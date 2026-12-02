@@ -36,22 +36,23 @@ use crate::{
         AuditLogQuery, ContactDirection, ContactInteraction, ContactPatch, ContactQuery,
         ContactRecord, DeliverabilityCounts, DeliverabilityEvent, DeliverabilityEventKind,
         DnsRecord, DomainDeliverabilityState, DomainProviderKind, DomainRecord, DomainStatus,
-        DomainUpdate, DraftListPage, HISTORY_SOURCE_LOCAL, HISTORY_SOURCE_SYNC, HistoryEventKind,
-        HistoryListPage, HistoryListQuery, IdempotencyRecord, ImapExpungedEntry, ImapFlagAction,
-        ImapFlagSet, ImapMailboxInfo, ImapMessageEntry, ImapStoreFlagsOutcome, InboxRule,
-        InboxRuleActions, InboxRulePatch, MAX_SQL_LIMIT, MailStore, MessageListPage,
-        MessageListQuery, NewAuditLogEntry, NewDeliverabilityEvent, NewDomainInput, NewInboxRule,
-        NewLabelInput, NewMessageInput, NewPendingApprovalInput, NewScheduledSend,
-        NewSuppressionInput, PendingApproval, ScheduledSend, ScheduledSendStatus, SnoozedThread,
-        StoredAttachment, StoredDraft, StoredHistoryEntry, StoredLabel, StoredMessage,
-        StoredThreadDetail, SuppressionEntry, SuppressionQuery, SuppressionReason,
-        SuppressionSource, SyncState, ThreadListPage, TriagePatch, TriageResult, UpdateLabelInput,
-        UpsertOutcome, UpsertOutcomeKind, UserSettings, VIP_REPLY_THRESHOLD, WatchSubscription,
+        DomainUpdate, DraftListPage, HistoryEventKind, HistoryListPage, HistoryListQuery,
+        IdempotencyRecord, ImapExpungedEntry, ImapFlagAction, ImapFlagSet, ImapMailboxInfo,
+        ImapMessageEntry, ImapStoreFlagsOutcome, InboxRule, InboxRuleActions, InboxRulePatch,
+        MAX_SQL_LIMIT, MailStore, MessageListPage, MessageListQuery, MutationOrigin,
+        NewAuditLogEntry, NewDeliverabilityEvent, NewDomainInput, NewInboxRule, NewLabelInput,
+        NewMessageInput, NewPendingApprovalInput, NewScheduledSend, NewSuppressionInput,
+        PendingApproval, ScheduledSend, ScheduledSendStatus, SnoozedThread, StoredAttachment,
+        StoredDraft, StoredHistoryEntry, StoredLabel, StoredMessage, StoredThreadDetail,
+        SuppressionEntry, SuppressionQuery, SuppressionReason, SuppressionSource, SyncState,
+        ThreadListPage, TriagePatch, TriageResult, UpdateLabelInput, UpsertOutcome,
+        UpsertOutcomeKind, UserSettings, VIP_REPLY_THRESHOLD, WatchSubscription,
         apply_domain_update, apply_inbox_rule_patch, clamp_sql_limit, compute_contact_is_vip,
-        compute_xgm_label_delta, format_history_page_token, normalize_and_validate_domain,
-        normalize_contact_email, normalize_deliverability_domain, normalize_domain_lookup_key,
-        normalize_inbox_rule_actions, normalize_optional_text, parse_history_page_token,
-        parse_simple_email_address, validate_and_normalize_contact_email,
+        compute_xgm_label_delta, format_history_page_token,
+        migrations::{apply_postgres_migrations_in_tx, is_postgres_schema_current},
+        normalize_and_validate_domain, normalize_contact_email, normalize_deliverability_domain,
+        normalize_domain_lookup_key, normalize_inbox_rule_actions, normalize_optional_text,
+        parse_history_page_token, parse_simple_email_address, validate_and_normalize_contact_email,
         validate_and_normalize_suppression_email, validate_deliverability_domain,
     },
 };
@@ -70,459 +71,11 @@ pub const PG_EVENTS_CHANNEL: &str = "nogml_events";
 /// Advisory lock key serializing idempotent DDL startup across concurrent nodes.
 pub(crate) const SCHEMA_ADVISORY_LOCK_KEY: i64 = 78_912_345_601;
 
-/// Monotonic schema version tracked in `nogml_schema_meta`.
-///
-/// Bump this whenever `SCHEMA_SQL` adds or changes tables, columns, or indexes so existing
-/// databases apply the idempotent DDL once under the advisory lock and skip `SCHEMA_SQL` on
-/// subsequent startups (avoiding `ShareLock` deadlocks against concurrent DML).
-const CURRENT_SCHEMA_VERSION: i32 = 12;
-
 /// Default per-mailbox setting keys created by `ensure_mailbox_seeded`.
 const SEEDED_SETTING_KEYS: &[&str] = &["send_as", "vacation", "auto_forwarding", "imap", "pop"];
 
 /// Safe payload size threshold under PostgreSQL's 8000-byte `NOTIFY` limit.
 const MAX_PG_NOTIFY_BYTES: usize = 7_500;
-
-const SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS nogml_schema_meta (
-    version INTEGER PRIMARY KEY
-);
-
-CREATE TABLE IF NOT EXISTS meta (
-    mailbox_id TEXT NOT NULL,
-    key TEXT NOT NULL,
-    int_val BIGINT,
-    text_val TEXT,
-    PRIMARY KEY (mailbox_id, key)
-);
-
-CREATE TABLE IF NOT EXISTS labels (
-    mailbox_id TEXT NOT NULL,
-    id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    label_type TEXT NOT NULL,
-    message_list_visibility TEXT,
-    label_list_visibility TEXT,
-    color_text TEXT,
-    color_background TEXT,
-    uid_validity BIGINT NOT NULL,
-    uid_next BIGINT NOT NULL DEFAULT 1,
-    upstream_label_id TEXT,
-    PRIMARY KEY (mailbox_id, id)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_labels_mailbox_name_lower
-    ON labels (mailbox_id, LOWER(name));
-CREATE UNIQUE INDEX IF NOT EXISTS idx_labels_mailbox_upstream
-    ON labels (mailbox_id, upstream_label_id) WHERE upstream_label_id IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS imap_meta (
-    mailbox_id TEXT NOT NULL,
-    mailbox_name TEXT NOT NULL,
-    uid_validity BIGINT NOT NULL,
-    uid_next BIGINT NOT NULL DEFAULT 1,
-    PRIMARY KEY (mailbox_id, mailbox_name)
-);
-
-CREATE TABLE IF NOT EXISTS imap_expunged_uids (
-    mailbox_id TEXT NOT NULL,
-    mailbox_key TEXT NOT NULL,
-    imap_uid BIGINT NOT NULL,
-    modseq BIGINT NOT NULL,
-    PRIMARY KEY (mailbox_id, mailbox_key, imap_uid)
-);
-CREATE INDEX IF NOT EXISTS idx_imap_expunged_mailbox_modseq
-    ON imap_expunged_uids (mailbox_id, mailbox_key, modseq);
-
-CREATE TABLE IF NOT EXISTS messages (
-    mailbox_id TEXT NOT NULL,
-    id TEXT NOT NULL,
-    thread_id TEXT NOT NULL,
-    raw_rfc2822 BYTEA NOT NULL,
-    snippet TEXT NOT NULL,
-    history_id BIGINT NOT NULL,
-    internal_date_ms BIGINT NOT NULL,
-    size_estimate INTEGER NOT NULL,
-    subject TEXT NOT NULL,
-    from_addr TEXT NOT NULL,
-    to_addrs_json TEXT NOT NULL,
-    cc_addrs_json TEXT NOT NULL,
-    bcc_addrs_json TEXT NOT NULL,
-    text_body TEXT NOT NULL,
-    html_body TEXT,
-    has_attachments BOOLEAN NOT NULL DEFAULT FALSE,
-    rfc822_message_id TEXT,
-    rfc822_message_id_norm TEXT,
-    in_reply_to TEXT,
-    references_header TEXT,
-    resend_id TEXT,
-    delivery_status TEXT,
-    upstream_gmail_id TEXT,
-    upstream_thread_id TEXT,
-    source TEXT NOT NULL DEFAULT 'local',
-    all_mail_uid BIGINT NOT NULL,
-    is_answered BOOLEAN NOT NULL DEFAULT FALSE,
-    is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
-    unsubscribe_json TEXT,
-    search_tsv TSVECTOR GENERATED ALWAYS AS (
-        to_tsvector(
-            'english',
-            coalesce(subject, '') || ' ' ||
-            coalesce(from_addr, '') || ' ' ||
-            coalesce(to_addrs_json, '') || ' ' ||
-            coalesce(cc_addrs_json, '') || ' ' ||
-            coalesce(text_body, '') || ' ' ||
-            coalesce(snippet, '')
-        )
-    ) STORED,
-    PRIMARY KEY (mailbox_id, id)
-);
-CREATE INDEX IF NOT EXISTS idx_messages_mailbox_thread_id
-    ON messages (mailbox_id, thread_id, internal_date_ms, id);
-CREATE INDEX IF NOT EXISTS idx_messages_mailbox_date_id
-    ON messages (mailbox_id, internal_date_ms DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_messages_mailbox_rfc822_norm
-    ON messages (mailbox_id, rfc822_message_id_norm);
-CREATE INDEX IF NOT EXISTS idx_messages_mailbox_resend_id
-    ON messages (mailbox_id, resend_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_mailbox_upstream_gmail
-    ON messages (mailbox_id, upstream_gmail_id) WHERE upstream_gmail_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_messages_mailbox_upstream_thread
-    ON messages (mailbox_id, upstream_thread_id);
-CREATE INDEX IF NOT EXISTS idx_messages_mailbox_all_mail_uid
-    ON messages (mailbox_id, all_mail_uid);
-CREATE INDEX IF NOT EXISTS idx_messages_search_tsv
-    ON messages USING GIN (search_tsv);
-
-CREATE TABLE IF NOT EXISTS message_labels (
-    mailbox_id TEXT NOT NULL,
-    message_id TEXT NOT NULL,
-    label_id TEXT NOT NULL,
-    imap_uid BIGINT NOT NULL,
-    PRIMARY KEY (mailbox_id, message_id, label_id),
-    FOREIGN KEY (mailbox_id, message_id) REFERENCES messages(mailbox_id, id) ON DELETE CASCADE,
-    FOREIGN KEY (mailbox_id, label_id) REFERENCES labels(mailbox_id, id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_message_labels_mailbox_label_uid
-    ON message_labels (mailbox_id, label_id, imap_uid);
-
-CREATE TABLE IF NOT EXISTS attachments (
-    mailbox_id TEXT NOT NULL,
-    id TEXT NOT NULL,
-    message_id TEXT NOT NULL,
-    part_id TEXT NOT NULL,
-    filename TEXT,
-    content_type TEXT NOT NULL,
-    content_id TEXT,
-    size_bytes BIGINT NOT NULL,
-    data BYTEA NOT NULL,
-    PRIMARY KEY (mailbox_id, id),
-    FOREIGN KEY (mailbox_id, message_id) REFERENCES messages(mailbox_id, id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_attachments_mailbox_message_id
-    ON attachments (mailbox_id, message_id, part_id, id);
-
-CREATE TABLE IF NOT EXISTS drafts (
-    mailbox_id TEXT NOT NULL,
-    id TEXT NOT NULL,
-    message_id TEXT NOT NULL,
-    updated_at_ms BIGINT NOT NULL,
-    PRIMARY KEY (mailbox_id, id),
-    UNIQUE (mailbox_id, message_id),
-    FOREIGN KEY (mailbox_id, message_id) REFERENCES messages(mailbox_id, id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_drafts_mailbox_updated
-    ON drafts (mailbox_id, updated_at_ms DESC, id DESC);
-
-CREATE TABLE IF NOT EXISTS history_events (
-    id BIGSERIAL PRIMARY KEY,
-    mailbox_id TEXT NOT NULL,
-    history_id BIGINT NOT NULL,
-    kind TEXT NOT NULL,
-    message_id TEXT NOT NULL,
-    thread_id TEXT NOT NULL,
-    label_ids_json TEXT NOT NULL,
-    context_labels_json TEXT NOT NULL DEFAULT '[]',
-    upstream_gmail_id TEXT,
-    source TEXT NOT NULL DEFAULT 'local'
-);
-ALTER TABLE history_events ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'local';
-CREATE INDEX IF NOT EXISTS idx_history_events_mailbox_hid
-    ON history_events (mailbox_id, history_id, id);
-
-CREATE TABLE IF NOT EXISTS sync_state (
-    mailbox_id TEXT NOT NULL,
-    account_key TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    last_history_id TEXT,
-    imap_mailbox TEXT,
-    imap_uid_validity BIGINT,
-    imap_last_uid BIGINT,
-    imap_highest_modseq BIGINT,
-    imap_folder_states_json TEXT NOT NULL DEFAULT '{}',
-    last_sync_at_ms BIGINT,
-    last_full_sync_at_ms BIGINT,
-    status TEXT NOT NULL,
-    last_error TEXT,
-    messages_synced BIGINT NOT NULL DEFAULT 0,
-    last_pushed_history_id BIGINT,
-    messages_pushed BIGINT NOT NULL DEFAULT 0,
-    PRIMARY KEY (mailbox_id, account_key)
-);
-ALTER TABLE sync_state ADD COLUMN IF NOT EXISTS imap_highest_modseq BIGINT;
-ALTER TABLE sync_state ADD COLUMN IF NOT EXISTS imap_folder_states_json TEXT NOT NULL DEFAULT '{}';
-
-CREATE TABLE IF NOT EXISTS watch_state (
-    mailbox_id TEXT PRIMARY KEY,
-    topic_name TEXT NOT NULL,
-    label_ids_json TEXT NOT NULL,
-    label_filter_behavior TEXT NOT NULL,
-    history_id BIGINT NOT NULL,
-    expiration_ms BIGINT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS settings (
-    mailbox_id TEXT NOT NULL,
-    key TEXT NOT NULL,
-    value_json TEXT NOT NULL,
-    PRIMARY KEY (mailbox_id, key)
-);
-
-CREATE TABLE IF NOT EXISTS pending_approvals (
-    mailbox_id TEXT NOT NULL,
-    id TEXT NOT NULL,
-    status TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    requester_json TEXT,
-    outbound_message_json TEXT NOT NULL,
-    reply_to_message_id TEXT,
-    thread_id TEXT,
-    draft_id TEXT,
-    sent_message_id TEXT,
-    provider_message_id TEXT,
-    decided_by TEXT,
-    decision_note TEXT,
-    created_at_ms BIGINT NOT NULL,
-    expires_at_ms BIGINT NOT NULL,
-    decided_at_ms BIGINT,
-    PRIMARY KEY (mailbox_id, id)
-);
-CREATE INDEX IF NOT EXISTS idx_pending_approvals_mailbox_status_created
-    ON pending_approvals (mailbox_id, status, created_at_ms DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_pending_approvals_mailbox_created
-    ON pending_approvals (mailbox_id, created_at_ms DESC, id DESC);
-
-CREATE TABLE IF NOT EXISTS contacts (
-    mailbox_id TEXT NOT NULL,
-    email TEXT NOT NULL,
-    display_name TEXT,
-    domain TEXT NOT NULL,
-    sent_count BIGINT NOT NULL DEFAULT 0,
-    received_count BIGINT NOT NULL DEFAULT 0,
-    replied_by_me_count BIGINT NOT NULL DEFAULT 0,
-    first_seen_at_ms BIGINT NOT NULL,
-    last_seen_at_ms BIGINT NOT NULL,
-    last_replied_at_ms BIGINT,
-    is_vip BOOLEAN NOT NULL DEFAULT FALSE,
-    vip_override BOOLEAN,
-    notes TEXT,
-    PRIMARY KEY (mailbox_id, email)
-);
-CREATE INDEX IF NOT EXISTS idx_contacts_mailbox_vip_activity
-    ON contacts (mailbox_id, is_vip DESC, replied_by_me_count DESC, last_seen_at_ms DESC, email ASC);
-CREATE INDEX IF NOT EXISTS idx_contacts_mailbox_domain
-    ON contacts (mailbox_id, domain);
-
-CREATE TABLE IF NOT EXISTS thread_annotations (
-    mailbox_id TEXT NOT NULL,
-    thread_id TEXT NOT NULL,
-    summary TEXT,
-    needs_reply BOOLEAN,
-    waiting_on TEXT,
-    priority TEXT,
-    due_at_ms BIGINT,
-    extracted_json TEXT NOT NULL DEFAULT '{}',
-    updated_by TEXT,
-    updated_at_ms BIGINT NOT NULL,
-    PRIMARY KEY (mailbox_id, thread_id)
-);
-CREATE INDEX IF NOT EXISTS idx_thread_annotations_mailbox_triage
-    ON thread_annotations (mailbox_id, needs_reply, waiting_on);
-
-CREATE TABLE IF NOT EXISTS idempotency_keys (
-    mailbox_id TEXT NOT NULL,
-    scope TEXT NOT NULL,
-    key TEXT NOT NULL,
-    response_json TEXT NOT NULL,
-    created_at_ms BIGINT NOT NULL,
-    expires_at_ms BIGINT NOT NULL,
-    PRIMARY KEY (mailbox_id, scope, key)
-);
-CREATE INDEX IF NOT EXISTS idx_idempotency_keys_expires
-    ON idempotency_keys (mailbox_id, expires_at_ms);
-
-CREATE TABLE IF NOT EXISTS audit_log (
-    seq BIGSERIAL PRIMARY KEY,
-    id TEXT NOT NULL,
-    mailbox_id TEXT NOT NULL,
-    timestamp_ms BIGINT NOT NULL,
-    actor TEXT NOT NULL,
-    scopes_json TEXT NOT NULL,
-    channel TEXT NOT NULL,
-    action TEXT NOT NULL,
-    target_ids_json TEXT NOT NULL,
-    outcome TEXT NOT NULL,
-    detail TEXT,
-    UNIQUE (mailbox_id, id)
-);
-CREATE INDEX IF NOT EXISTS idx_audit_log_mailbox_ts_seq
-    ON audit_log (mailbox_id, timestamp_ms DESC, seq DESC);
-CREATE INDEX IF NOT EXISTS idx_audit_log_mailbox_lower_action_ts
-    ON audit_log (mailbox_id, LOWER(action), timestamp_ms DESC, seq DESC);
-CREATE INDEX IF NOT EXISTS idx_audit_log_mailbox_lower_actor_ts
-    ON audit_log (mailbox_id, LOWER(actor), timestamp_ms DESC, seq DESC);
-
-CREATE TABLE IF NOT EXISTS snoozed_threads (
-    mailbox_id TEXT NOT NULL,
-    thread_id TEXT NOT NULL,
-    snooze_until_ms BIGINT NOT NULL,
-    created_at_ms BIGINT NOT NULL,
-    PRIMARY KEY (mailbox_id, thread_id)
-);
-CREATE INDEX IF NOT EXISTS idx_snoozed_threads_due
-    ON snoozed_threads (snooze_until_ms, mailbox_id, thread_id);
-CREATE INDEX IF NOT EXISTS idx_snoozed_threads_mailbox_due
-    ON snoozed_threads (mailbox_id, snooze_until_ms, thread_id);
-
-CREATE TABLE IF NOT EXISTS scheduled_sends (
-    mailbox_id TEXT NOT NULL,
-    id TEXT NOT NULL,
-    status TEXT NOT NULL,
-    send_at_ms BIGINT NOT NULL,
-    outbound_message_json TEXT NOT NULL,
-    reply_to_message_id TEXT,
-    thread_id TEXT,
-    sent_message_id TEXT,
-    provider_message_id TEXT,
-    last_error TEXT,
-    created_at_ms BIGINT NOT NULL,
-    updated_at_ms BIGINT NOT NULL,
-    PRIMARY KEY (mailbox_id, id)
-);
-CREATE INDEX IF NOT EXISTS idx_scheduled_sends_mailbox_status_send_at
-    ON scheduled_sends (mailbox_id, status, send_at_ms, id);
-CREATE INDEX IF NOT EXISTS idx_scheduled_sends_due_status
-    ON scheduled_sends (status, send_at_ms, mailbox_id, id);
-
-CREATE TABLE IF NOT EXISTS inbox_rules (
-    mailbox_id TEXT NOT NULL,
-    id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    enabled BOOLEAN NOT NULL DEFAULT TRUE,
-    match_query TEXT NOT NULL,
-    vip_only BOOLEAN NOT NULL DEFAULT FALSE,
-    actions_json TEXT NOT NULL,
-    created_at_ms BIGINT NOT NULL,
-    updated_at_ms BIGINT NOT NULL,
-    PRIMARY KEY (mailbox_id, id)
-);
-CREATE INDEX IF NOT EXISTS idx_inbox_rules_mailbox_created
-    ON inbox_rules (mailbox_id, created_at_ms ASC, id ASC);
-
-CREATE TABLE IF NOT EXISTS message_embeddings (
-    mailbox_id TEXT NOT NULL,
-    message_id TEXT NOT NULL,
-    model TEXT NOT NULL,
-    dims INTEGER NOT NULL,
-    vector BYTEA NOT NULL,
-    updated_at_ms BIGINT NOT NULL,
-    PRIMARY KEY (mailbox_id, message_id)
-);
-CREATE INDEX IF NOT EXISTS idx_message_embeddings_mailbox_model
-    ON message_embeddings (mailbox_id, model);
-
-CREATE TABLE IF NOT EXISTS domains (
-    id TEXT PRIMARY KEY,
-    domain TEXT NOT NULL UNIQUE,
-    mailbox_id TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    provider_domain_id TEXT,
-    status TEXT NOT NULL,
-    dns_records_json TEXT NOT NULL,
-    dkim_verified BOOLEAN NOT NULL DEFAULT FALSE,
-    spf_verified BOOLEAN NOT NULL DEFAULT FALSE,
-    dmarc_verified BOOLEAN NOT NULL DEFAULT FALSE,
-    mx_verified BOOLEAN NOT NULL DEFAULT FALSE,
-    catch_all_mailbox TEXT,
-    created_at_ms BIGINT NOT NULL,
-    verified_at_ms BIGINT,
-    last_checked_at_ms BIGINT,
-    last_error TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_domains_mailbox_created
-    ON domains (mailbox_id, created_at_ms ASC, domain ASC);
-CREATE INDEX IF NOT EXISTS idx_domains_status
-    ON domains (status, domain);
-
-CREATE TABLE IF NOT EXISTS suppression_list (
-    email TEXT PRIMARY KEY,
-    reason TEXT NOT NULL,
-    source TEXT NOT NULL,
-    detail TEXT,
-    created_at_ms BIGINT NOT NULL,
-    expires_at_ms BIGINT
-);
-CREATE INDEX IF NOT EXISTS idx_suppression_list_created
-    ON suppression_list (created_at_ms DESC, email ASC);
-CREATE INDEX IF NOT EXISTS idx_suppression_list_reason_created
-    ON suppression_list (reason, created_at_ms DESC, email ASC);
-CREATE INDEX IF NOT EXISTS idx_suppression_list_expires
-    ON suppression_list (expires_at_ms);
-
-CREATE TABLE IF NOT EXISTS deliverability_events (
-    id TEXT PRIMARY KEY,
-    domain TEXT NOT NULL,
-    mailbox_id TEXT,
-    kind TEXT NOT NULL,
-    recipient TEXT,
-    provider TEXT,
-    detail TEXT,
-    created_at_ms BIGINT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_deliverability_events_domain_ts
-    ON deliverability_events (domain, created_at_ms DESC, kind);
-CREATE INDEX IF NOT EXISTS idx_deliverability_events_ts
-    ON deliverability_events (created_at_ms DESC);
-
-CREATE TABLE IF NOT EXISTS deliverability_domain_state (
-    domain TEXT PRIMARY KEY,
-    manually_paused BOOLEAN NOT NULL DEFAULT FALSE,
-    pause_reason TEXT,
-    resumed_at_ms BIGINT,
-    updated_at_ms BIGINT NOT NULL
-);
-"#;
-
-const MIGRATION_V7_PRE_SQL: &str = r#"
-DO $$
-BEGIN
-    IF to_regclass('messages') IS NOT NULL THEN
-        ALTER TABLE messages ADD COLUMN IF NOT EXISTS unsubscribe_json TEXT;
-    END IF;
-    IF to_regclass('idx_labels_mailbox_name_lower') IS NOT NULL THEN
-        IF NOT EXISTS (
-            SELECT 1
-            FROM pg_index i
-            JOIN pg_class c ON c.oid = i.indexrelid
-            WHERE c.relname = 'idx_labels_mailbox_name_lower'
-              AND i.indisunique
-        ) THEN
-            DROP INDEX idx_labels_mailbox_name_lower;
-        END IF;
-    END IF;
-END $$;
-DROP INDEX IF EXISTS idx_audit_log_mailbox_action_ts;
-DROP INDEX IF EXISTS idx_audit_log_mailbox_actor_ts;
-"#;
 
 /// Parse a PostgreSQL URL or libpq connection string, detecting whether TLS is required
 /// (`sslmode=require`, `sslmode=verify-ca`, or `sslmode=verify-full`) and normalizing
@@ -693,7 +246,7 @@ impl PostgresStore {
         self.schema_ready
             .get_or_try_init(|| async {
                 let mut conn = self.get_conn().await?;
-                if is_schema_current(&conn).await? {
+                if is_postgres_schema_current(&conn).await? {
                     return Ok::<(), AppError>(());
                 }
                 let tx = conn.transaction().await.map_err(pg_err)?;
@@ -703,18 +256,8 @@ impl PostgresStore {
                 )
                 .await
                 .map_err(pg_err)?;
-                if !is_schema_current(&tx).await? {
-                    tx.batch_execute(MIGRATION_V7_PRE_SQL)
-                        .await
-                        .map_err(pg_err)?;
-                    tx.batch_execute(SCHEMA_SQL).await.map_err(pg_err)?;
-                    tx.execute(
-                        "INSERT INTO nogml_schema_meta (version) VALUES ($1)
-                         ON CONFLICT (version) DO NOTHING",
-                        &[&CURRENT_SCHEMA_VERSION],
-                    )
-                    .await
-                    .map_err(pg_err)?;
+                if !is_postgres_schema_current(&tx).await? {
+                    apply_postgres_migrations_in_tx(&tx).await?;
                 }
                 tx.commit().await.map_err(pg_err)?;
                 Ok::<(), AppError>(())
@@ -1173,26 +716,6 @@ async fn send_pg_notify(pool: &Pool, channel: &str, payload: &str) -> AppResult<
 // Seeding & Helper Functions
 // ============================================================================
 
-async fn is_schema_current(client: &impl GenericClient) -> AppResult<bool> {
-    let meta_exists: bool = client
-        .query_one("SELECT to_regclass('nogml_schema_meta') IS NOT NULL", &[])
-        .await
-        .map_err(pg_err)?
-        .get(0);
-    if !meta_exists {
-        return Ok(false);
-    }
-    let current: bool = client
-        .query_one(
-            "SELECT EXISTS (SELECT 1 FROM nogml_schema_meta WHERE version >= $1)",
-            &[&CURRENT_SCHEMA_VERSION],
-        )
-        .await
-        .map_err(pg_err)?
-        .get(0);
-    Ok(current)
-}
-
 async fn is_mailbox_seeded(client: &impl GenericClient, mailbox_id: &str) -> AppResult<bool> {
     let expected_labels = SYSTEM_LABEL_IDS.len() as i64;
     let expected_settings = SEEDED_SETTING_KEYS.len() as i64;
@@ -1510,7 +1033,7 @@ async fn record_history_event(
     label_ids: &[String],
     context_labels: &[String],
     upstream_gmail_id: Option<&str>,
-    source: &str,
+    source: MutationOrigin,
 ) -> AppResult<()> {
     let labels_json = serde_json::to_string(label_ids)
         .map_err(|e| AppError::Storage(format!("JSON encode error: {e}")))?;
@@ -1518,6 +1041,7 @@ async fn record_history_event(
         .map_err(|e| AppError::Storage(format!("JSON encode error: {e}")))?;
     let hid_i64 = history_id as i64;
     let kind_str = history_kind_to_str(kind);
+    let source_str = source.as_str();
     tx.execute(
         "INSERT INTO history_events (mailbox_id, history_id, kind, message_id, thread_id, label_ids_json, context_labels_json, upstream_gmail_id, source)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
@@ -1530,7 +1054,7 @@ async fn record_history_event(
             &labels_json,
             &ctx_json,
             &upstream_gmail_id,
-            &source,
+            &source_str,
         ],
     )
     .await
@@ -1924,14 +1448,14 @@ async fn insert_message_tx(
     mailbox_id: &str,
     input: NewMessageInput,
 ) -> AppResult<StoredMessage> {
-    insert_message_tx_with_source(tx, mailbox_id, input, HISTORY_SOURCE_LOCAL).await
+    insert_message_tx_with_source(tx, mailbox_id, input, MutationOrigin::Local).await
 }
 
 async fn insert_message_tx_with_source(
     tx: &Transaction<'_>,
     mailbox_id: &str,
     input: NewMessageInput,
-    history_source: &str,
+    history_source: MutationOrigin,
 ) -> AppResult<StoredMessage> {
     let msg_id = input
         .id
@@ -2160,7 +1684,7 @@ async fn modify_message_labels_resolved_tx(
         message_id,
         resolved_add,
         resolved_remove,
-        HISTORY_SOURCE_LOCAL,
+        MutationOrigin::Local,
     )
     .await
 }
@@ -2171,7 +1695,7 @@ async fn modify_message_labels_resolved_tx_with_source(
     message_id: &str,
     resolved_add: &[String],
     resolved_remove: &[String],
-    history_source: &str,
+    history_source: MutationOrigin,
 ) -> AppResult<StoredMessage> {
     let mut msg = load_message_by_id_for_update(tx, mailbox_id, message_id)
         .await?
@@ -2307,14 +1831,14 @@ async fn delete_message_tx(
     mailbox_id: &str,
     id: &str,
 ) -> AppResult<Option<StoredMessage>> {
-    delete_message_tx_with_source(tx, mailbox_id, id, HISTORY_SOURCE_LOCAL).await
+    delete_message_tx_with_source(tx, mailbox_id, id, MutationOrigin::Local).await
 }
 
 async fn delete_message_tx_with_source(
     tx: &Transaction<'_>,
     mailbox_id: &str,
     id: &str,
-    history_source: &str,
+    history_source: MutationOrigin,
 ) -> AppResult<Option<StoredMessage>> {
     let Some(msg) = load_message_by_id_for_update(tx, mailbox_id, id).await? else {
         return Ok(None);
@@ -3699,7 +3223,7 @@ impl MailStore for PostgresStore {
                     thread_id,
                     label_ids,
                     upstream_gmail_id,
-                    source,
+                    source: MutationOrigin::from_str_lossy(&source),
                 },
             ));
             if matched.len() > max_results {
@@ -4560,6 +4084,11 @@ impl MailStore for PostgresStore {
     }
 
     async fn delete_label(&self, id: &str) -> AppResult<()> {
+        self.delete_label_with_origin(id, MutationOrigin::Local)
+            .await
+    }
+
+    async fn delete_label_with_origin(&self, id: &str, origin: MutationOrigin) -> AppResult<()> {
         let mut conn = self.ready_conn().await?;
         let tx = conn.transaction().await.map_err(pg_err)?;
         let mb = self.mailbox_id.as_str();
@@ -4609,7 +4138,7 @@ impl MailStore for PostgresStore {
                 std::slice::from_ref(&id_owned),
                 &ctx,
                 up_id.as_deref(),
-                HISTORY_SOURCE_LOCAL,
+                origin,
             )
             .await?;
         }
@@ -4944,7 +4473,16 @@ impl MailStore for PostgresStore {
         }))
     }
 
-    async fn create_draft(&self, mut message: NewMessageInput) -> AppResult<StoredDraft> {
+    async fn create_draft(&self, message: NewMessageInput) -> AppResult<StoredDraft> {
+        self.create_draft_with_origin(message, MutationOrigin::Local)
+            .await
+    }
+
+    async fn create_draft_with_origin(
+        &self,
+        mut message: NewMessageInput,
+        origin: MutationOrigin,
+    ) -> AppResult<StoredDraft> {
         if !message.label_ids.iter().any(|l| l == LABEL_DRAFT) {
             message.label_ids.push(LABEL_DRAFT.to_string());
         }
@@ -4952,7 +4490,7 @@ impl MailStore for PostgresStore {
         let tx = conn.transaction().await.map_err(pg_err)?;
         let mb = self.mailbox_id.as_str();
 
-        let stored_msg = insert_message_tx(&tx, mb, message).await?;
+        let stored_msg = insert_message_tx_with_source(&tx, mb, message, origin).await?;
         let draft_id = format!("r{}", new_hex_id());
         let now = Utc::now();
         let now_ms = now.timestamp_millis();
@@ -4973,7 +4511,17 @@ impl MailStore for PostgresStore {
     async fn update_draft(
         &self,
         draft_id: &str,
+        message: NewMessageInput,
+    ) -> AppResult<StoredDraft> {
+        self.update_draft_with_origin(draft_id, message, MutationOrigin::Local)
+            .await
+    }
+
+    async fn update_draft_with_origin(
+        &self,
+        draft_id: &str,
         mut message: NewMessageInput,
+        origin: MutationOrigin,
     ) -> AppResult<StoredDraft> {
         if !message.label_ids.iter().any(|l| l == LABEL_DRAFT) {
             message.label_ids.push(LABEL_DRAFT.to_string());
@@ -4992,7 +4540,7 @@ impl MailStore for PostgresStore {
             .ok_or_else(|| AppError::NotFound(format!("Draft not found: {draft_id}")))?
             .get(0);
 
-        let new_msg = insert_message_tx(&tx, mb, message).await?;
+        let new_msg = insert_message_tx_with_source(&tx, mb, message, origin).await?;
         let now = Utc::now();
         let now_ms = now.timestamp_millis();
         tx.execute(
@@ -5001,7 +4549,7 @@ impl MailStore for PostgresStore {
         )
         .await
         .map_err(pg_err)?;
-        delete_message_tx(&tx, mb, &old_msg_id).await?;
+        delete_message_tx_with_source(&tx, mb, &old_msg_id, origin).await?;
 
         tx.commit().await.map_err(pg_err)?;
         Ok(StoredDraft {
@@ -5012,6 +4560,15 @@ impl MailStore for PostgresStore {
     }
 
     async fn delete_draft(&self, draft_id: &str) -> AppResult<bool> {
+        self.delete_draft_with_origin(draft_id, MutationOrigin::Local)
+            .await
+    }
+
+    async fn delete_draft_with_origin(
+        &self,
+        draft_id: &str,
+        origin: MutationOrigin,
+    ) -> AppResult<bool> {
         let mut conn = self.ready_conn().await?;
         let tx = conn.transaction().await.map_err(pg_err)?;
         let mb = self.mailbox_id.as_str();
@@ -5033,7 +4590,7 @@ impl MailStore for PostgresStore {
         )
         .await
         .map_err(pg_err)?;
-        delete_message_tx(&tx, mb, &msg_id).await?;
+        delete_message_tx_with_source(&tx, mb, &msg_id, origin).await?;
         tx.commit().await.map_err(pg_err)?;
         Ok(true)
     }
@@ -6368,7 +5925,7 @@ impl MailStore for PostgresStore {
                         &existing_id,
                         &to_add,
                         &to_remove,
-                        HISTORY_SOURCE_SYNC,
+                        MutationOrigin::Sync,
                     )
                     .await?
                 } else {
@@ -6441,7 +5998,7 @@ impl MailStore for PostgresStore {
                     &existing_id,
                     &to_add,
                     &[],
-                    HISTORY_SOURCE_SYNC,
+                    MutationOrigin::Sync,
                 )
                 .await?
             } else {
@@ -6457,7 +6014,7 @@ impl MailStore for PostgresStore {
         }
 
         // 3. Insert new message
-        let inserted = insert_message_tx_with_source(&tx, mb, input, HISTORY_SOURCE_SYNC).await?;
+        let inserted = insert_message_tx_with_source(&tx, mb, input, MutationOrigin::Sync).await?;
         tx.commit().await.map_err(pg_err)?;
         Ok(UpsertOutcome {
             kind: UpsertOutcomeKind::Inserted,
@@ -6493,7 +6050,7 @@ impl MailStore for PostgresStore {
             id,
             &resolved_add,
             &resolved_remove,
-            HISTORY_SOURCE_SYNC,
+            MutationOrigin::Sync,
         )
         .await?;
         tx.commit().await.map_err(pg_err)?;
@@ -6596,7 +6153,7 @@ impl MailStore for PostgresStore {
         let deleted = match row {
             Some(r) => {
                 let mid: String = r.get(0);
-                delete_message_tx_with_source(&tx, mb, &mid, HISTORY_SOURCE_SYNC).await?
+                delete_message_tx_with_source(&tx, mb, &mid, MutationOrigin::Sync).await?
             }
             None => None,
         };
@@ -9052,10 +8609,14 @@ mod tests {
 
     #[test]
     fn postgres_schema_version_9_includes_domains_table_and_indexes() {
+        use crate::storage::migrations::{
+            CURRENT_SCHEMA_VERSION, combined_postgres_migrations_sql,
+        };
         const {
             assert!(CURRENT_SCHEMA_VERSION >= 9);
         }
-        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS domains"));
+        let schema_sql = combined_postgres_migrations_sql();
+        assert!(schema_sql.contains("CREATE TABLE IF NOT EXISTS domains"));
         for col in [
             "id TEXT PRIMARY KEY",
             "domain TEXT NOT NULL UNIQUE",
@@ -9077,17 +8638,21 @@ mod tests {
             "idx_domains_status",
         ] {
             assert!(
-                SCHEMA_SQL.contains(col),
-                "Postgres SCHEMA_SQL missing expected DDL fragment: {col}"
+                schema_sql.contains(col),
+                "Postgres migrations missing expected DDL fragment: {col}"
             );
         }
     }
 
     #[test]
     fn postgres_schema_version_10_includes_sync_state_imap_columns() {
+        use crate::storage::migrations::{
+            CURRENT_SCHEMA_VERSION, combined_postgres_migrations_sql,
+        };
         const {
             assert!(CURRENT_SCHEMA_VERSION >= 10);
         }
+        let schema_sql = combined_postgres_migrations_sql();
         for ddl in [
             "imap_highest_modseq BIGINT",
             "imap_folder_states_json TEXT NOT NULL DEFAULT '{}'",
@@ -9095,20 +8660,24 @@ mod tests {
             "ALTER TABLE sync_state ADD COLUMN IF NOT EXISTS imap_folder_states_json TEXT NOT NULL DEFAULT '{}';",
         ] {
             assert!(
-                SCHEMA_SQL.contains(ddl),
-                "Postgres SCHEMA_SQL missing expected sync_state DDL fragment: {ddl}"
+                schema_sql.contains(ddl),
+                "Postgres migrations missing expected sync_state DDL fragment: {ddl}"
             );
         }
     }
 
     #[test]
     fn postgres_schema_version_11_includes_deliverability_tables_and_indexes() {
+        use crate::storage::migrations::{
+            CURRENT_SCHEMA_VERSION, combined_postgres_migrations_sql,
+        };
         const {
             assert!(CURRENT_SCHEMA_VERSION >= 11);
         }
-        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS suppression_list"));
-        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS deliverability_events"));
-        assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS deliverability_domain_state"));
+        let schema_sql = combined_postgres_migrations_sql();
+        assert!(schema_sql.contains("CREATE TABLE IF NOT EXISTS suppression_list"));
+        assert!(schema_sql.contains("CREATE TABLE IF NOT EXISTS deliverability_events"));
+        assert!(schema_sql.contains("CREATE TABLE IF NOT EXISTS deliverability_domain_state"));
         for col in [
             "email TEXT PRIMARY KEY",
             "reason TEXT NOT NULL",
@@ -9127,16 +8696,22 @@ mod tests {
             "updated_at_ms BIGINT NOT NULL",
         ] {
             assert!(
-                SCHEMA_SQL.contains(col),
-                "Postgres SCHEMA_SQL missing expected deliverability DDL fragment: {col}"
+                schema_sql.contains(col),
+                "Postgres migrations missing expected deliverability DDL fragment: {col}"
             );
         }
     }
 
     #[test]
     fn postgres_schema_version_12_includes_suppression_created_index() {
+        use crate::storage::migrations::{
+            CURRENT_SCHEMA_VERSION, POSTGRES_MIGRATIONS, combined_postgres_migrations_sql,
+        };
         assert_eq!(CURRENT_SCHEMA_VERSION, 12);
-        assert!(SCHEMA_SQL.contains("CREATE INDEX IF NOT EXISTS idx_suppression_list_created"));
-        assert!(SCHEMA_SQL.contains("ON suppression_list (created_at_ms DESC, email ASC)"));
+        let schema_sql = combined_postgres_migrations_sql();
+        assert!(schema_sql.contains("CREATE TABLE IF NOT EXISTS schema_migrations"));
+        assert!(schema_sql.contains("CREATE INDEX IF NOT EXISTS idx_suppression_list_created"));
+        assert!(schema_sql.contains("ON suppression_list (created_at_ms DESC, email ASC)"));
+        assert_eq!(POSTGRES_MIGRATIONS.last().unwrap().version, 12);
     }
 }

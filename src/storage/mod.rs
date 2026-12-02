@@ -4,6 +4,7 @@
 //! IMAP, Resend, and Sync modules depend solely on `Arc<dyn MailStore>`.
 
 pub mod memory;
+pub mod migrations;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub mod sqlite;
@@ -23,9 +24,9 @@ use crate::{
     error::{AppError, AppResult},
     models::{
         AttachmentMeta, AutoForwarding, ContactSummary, Delegate, EmailAddress, ForwardingAddress,
-        GmailFilter, ImapSettings, LABEL_DRAFT, LABEL_STARRED, LABEL_UNREAD, LabelColor,
-        LanguageSettings, PopSettings, Profile, SendAs, ThreadSummary, UnsubscribeInfo,
-        VacationSettings,
+        GmailFilter, ImapSettings, LABEL_DRAFT, LABEL_INBOX, LABEL_STARRED, LABEL_TRASH,
+        LABEL_UNREAD, LabelColor, LanguageSettings, PopSettings, Profile, SendAs, ThreadSummary,
+        UnsubscribeInfo, VacationSettings,
     },
     transport::OutboundMessage,
 };
@@ -175,17 +176,66 @@ pub enum HistoryEventKind {
     LabelRemoved,
 }
 
-/// History event origin: local API/MCP/IMAP/rule mutation.
+/// History event origin wire string for local API/MCP/IMAP/rule mutations.
 pub const HISTORY_SOURCE_LOCAL: &str = "local";
-/// History event origin: upstream sync pull (`upsert_synced_message`, upstream delete/modify).
+/// History event origin wire string for upstream sync pulls.
 pub const HISTORY_SOURCE_SYNC: &str = "sync";
+
+/// Typed origin of a history-emitting store mutation.
+///
+/// Serializes to `"local"` or `"sync"` at SQL and JSON boundaries.
+/// Local mutations are eligible for bidirectional pushback; sync-originated
+/// mutations are suppressed from pushback to prevent echo loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MutationOrigin {
+    /// Local API, MCP, IMAP, or inbox-rule mutation.
+    #[default]
+    Local,
+    /// Upstream sync pull mutation (`SyncStore`).
+    Sync,
+}
+
+impl MutationOrigin {
+    /// Canonical lowercase wire representation (`"local"` or `"sync"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => HISTORY_SOURCE_LOCAL,
+            Self::Sync => HISTORY_SOURCE_SYNC,
+        }
+    }
+
+    /// Lossy parser for persisted storage columns, defaulting unknown values to [`Self::Local`].
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            HISTORY_SOURCE_SYNC => Self::Sync,
+            _ => Self::Local,
+        }
+    }
+}
+
+impl std::fmt::Display for MutationOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for MutationOrigin {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            HISTORY_SOURCE_LOCAL => Ok(Self::Local),
+            HISTORY_SOURCE_SYNC => Ok(Self::Sync),
+            other => Err(AppError::BadRequest(format!(
+                "Invalid mutation origin '{other}': expected 'local' or 'sync'"
+            ))),
+        }
+    }
+}
 
 /// Default stale-lease threshold (5 minutes) for reclaiming orphaned `Sending` scheduled sends.
 pub const DEFAULT_SCHEDULED_SEND_STALE_LEASE_MS: i64 = 5 * 60 * 1000;
-
-fn default_history_source() -> String {
-    HISTORY_SOURCE_LOCAL.to_string()
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredHistoryEntry {
@@ -196,8 +246,8 @@ pub struct StoredHistoryEntry {
     pub label_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_gmail_id: Option<String>,
-    #[serde(default = "default_history_source")]
-    pub source: String,
+    #[serde(default)]
+    pub source: MutationOrigin,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1778,7 +1828,26 @@ pub trait MailStore: Send + Sync {
 
     // --- Upstream Sync & Deduplication ---
     async fn upsert_synced_message(&self, input: NewMessageInput) -> AppResult<UpsertOutcome>;
-    /// Modify labels on a message due to an upstream sync pull, recording history with `source = "sync"`.
+    /// Modify labels on a message, recording history events tagged with `origin`.
+    async fn modify_message_labels_with_origin(
+        &self,
+        id: &str,
+        add_labels: &[String],
+        remove_labels: &[String],
+        origin: MutationOrigin,
+    ) -> AppResult<StoredMessage> {
+        match origin {
+            MutationOrigin::Local => {
+                self.modify_message_labels(id, add_labels, remove_labels)
+                    .await
+            }
+            MutationOrigin::Sync => {
+                self.modify_synced_message_labels(id, add_labels, remove_labels)
+                    .await
+            }
+        }
+    }
+    /// Modify labels on a message due to an upstream sync pull, recording history with `MutationOrigin::Sync`.
     async fn modify_synced_message_labels(
         &self,
         id: &str,
@@ -1787,6 +1856,58 @@ pub trait MailStore: Send + Sync {
     ) -> AppResult<StoredMessage> {
         self.modify_message_labels(id, add_labels, remove_labels)
             .await
+    }
+    /// Move a message to Trash, recording history events tagged with `origin`.
+    async fn trash_message_with_origin(
+        &self,
+        id: &str,
+        origin: MutationOrigin,
+    ) -> AppResult<StoredMessage> {
+        self.modify_message_labels_with_origin(
+            id,
+            &[LABEL_TRASH.to_string()],
+            &[LABEL_INBOX.to_string()],
+            origin,
+        )
+        .await
+    }
+    /// Remove a message from Trash, recording history events tagged with `origin`.
+    async fn untrash_message_with_origin(
+        &self,
+        id: &str,
+        origin: MutationOrigin,
+    ) -> AppResult<StoredMessage> {
+        self.modify_message_labels_with_origin(id, &[], &[LABEL_TRASH.to_string()], origin)
+            .await
+    }
+    /// Create a draft, recording history events tagged with `origin`.
+    async fn create_draft_with_origin(
+        &self,
+        message: NewMessageInput,
+        _origin: MutationOrigin,
+    ) -> AppResult<StoredDraft> {
+        self.create_draft(message).await
+    }
+    /// Update an existing draft, recording history events tagged with `origin`.
+    async fn update_draft_with_origin(
+        &self,
+        draft_id: &str,
+        message: NewMessageInput,
+        _origin: MutationOrigin,
+    ) -> AppResult<StoredDraft> {
+        self.update_draft(draft_id, message).await
+    }
+    /// Delete a draft and its backing message, recording history events tagged with `origin`.
+    async fn delete_draft_with_origin(
+        &self,
+        draft_id: &str,
+        _origin: MutationOrigin,
+    ) -> AppResult<bool> {
+        self.delete_draft(draft_id).await
+    }
+    /// Delete a user label, recording `LabelRemoved` history events tagged with `origin`.
+    async fn delete_label_with_origin(&self, id: &str, _origin: MutationOrigin) -> AppResult<()> {
+        self.delete_label(id).await
     }
     /// Update `is_answered` / `is_deleted` flags on a synced message without recording a local
     /// history mutation (prevents echo loops during bidirectional sync).

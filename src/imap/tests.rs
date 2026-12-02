@@ -2096,7 +2096,7 @@ async fn test_imap_condstore_qresync_enable_and_edge_cases() {
 async fn test_imap_xgm_raw_search_and_xgm_labels_store_and_search() {
     use crate::{
         mime::{ComposeEmailInput, build_rfc2822},
-        storage::{HISTORY_SOURCE_LOCAL, HistoryEventKind, MemoryStore, NewAttachmentInput},
+        storage::{HistoryEventKind, MemoryStore, MutationOrigin, NewAttachmentInput},
     };
 
     let store = Arc::new(MemoryStore::new("agent@example.com"));
@@ -2401,7 +2401,7 @@ async fn test_imap_xgm_raw_search_and_xgm_labels_store_and_search() {
         .unwrap();
     assert!(
         hist.entries.iter().any(|rec| {
-            rec.kind == HistoryEventKind::LabelAdded && rec.source == HISTORY_SOURCE_LOCAL
+            rec.kind == HistoryEventKind::LabelAdded && rec.source == MutationOrigin::Local
         }),
         "expected local LabelAdded history event, got {:?}",
         hist.entries

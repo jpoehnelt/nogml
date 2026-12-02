@@ -50,6 +50,7 @@ use crate::{
     storage::{ImapFolderSyncState, NewLabelInput, StoredMessage, SyncState},
     sync::{
         LocalMutation, LocalMutationKind, PullReport, PushReport, SyncRunOptions, SyncSource,
+        SyncStore,
         gmail_api::{acquire_access_token, invalidate_access_token},
         ingest_synced_message, run_gmail_sync,
     },
@@ -533,7 +534,7 @@ fn prune_uid_map(map: &mut BTreeMap<u32, String>, max_entries: usize) {
 }
 
 async fn resolve_folder_label_id(
-    state: &AppState,
+    sync_store: &SyncStore,
     folder: &str,
     archive_mailbox: &str,
     user_label_cache: &mut HashMap<String, String>,
@@ -552,8 +553,7 @@ async fn resolve_folder_label_id(
     if let Some(existing) = user_label_cache.get(name) {
         return Ok(Some(existing.clone()));
     }
-    let stored = state
-        .store
+    let stored = sync_store
         .upsert_upstream_label(NewLabelInput {
             name: name.to_string(),
             upstream_label_id: Some(format!("imap:{name}")),
@@ -566,7 +566,7 @@ async fn resolve_folder_label_id(
 }
 
 async fn collect_labels_from_fetch(
-    state: &AppState,
+    sync_store: &SyncStore,
     fetch: &FetchedImapMessage,
     selected_mailbox: &str,
     archive_mailbox: &str,
@@ -628,8 +628,7 @@ async fn collect_labels_from_fetch(
                     let local_id = if let Some(existing) = user_label_cache.get(user_name) {
                         existing.clone()
                     } else {
-                        let stored = state
-                            .store
+                        let stored = sync_store
                             .upsert_upstream_label(NewLabelInput {
                                 name: user_name.to_string(),
                                 upstream_label_id: Some(format!("imap:{user_name}")),
@@ -645,7 +644,7 @@ async fn collect_labels_from_fetch(
             }
         }
     } else if let Some(folder_lbl) = resolve_folder_label_id(
-        state,
+        sync_store,
         selected_mailbox,
         archive_mailbox,
         user_label_cache,
@@ -661,7 +660,7 @@ async fn collect_labels_from_fetch(
 
 #[allow(clippy::too_many_arguments)]
 async fn apply_fetched_metadata_delta(
-    state: &AppState,
+    sync_store: &SyncStore,
     existing: &StoredMessage,
     fetch: &FetchedImapMessage,
     selected_mailbox: &str,
@@ -679,7 +678,7 @@ async fn apply_fetched_metadata_delta(
 
     if has_xgm && fetch.gmail_labels.is_some() {
         let desired = collect_labels_from_fetch(
-            state,
+            sync_store,
             fetch,
             selected_mailbox,
             archive_mailbox,
@@ -728,16 +727,14 @@ async fn apply_fetched_metadata_delta(
     if !to_add.is_empty() || !to_remove.is_empty() {
         to_add.sort();
         to_remove.sort();
-        state
-            .store
-            .modify_synced_message_labels(&existing.id, &to_add, &to_remove)
+        sync_store
+            .modify_message_labels(&existing.id, &to_add, &to_remove)
             .await?;
         changed = true;
     }
 
     if existing.is_answered != fetch.is_answered || existing.is_deleted != fetch.is_deleted {
-        state
-            .store
+        sync_store
             .update_synced_message_flags(&existing.id, fetch.is_answered, fetch.is_deleted)
             .await?;
         changed = true;
@@ -952,8 +949,9 @@ impl SyncSource for GmailImapSyncSource {
         let qresync_enabled = enabled_ext.qresync;
         let utf8_accept = enabled_ext.utf8_accept;
 
+        let sync_store = state.sync_store();
         let mut user_label_cache: HashMap<String, String> = HashMap::new();
-        for lbl in state.store.list_labels().await? {
+        for lbl in sync_store.list_labels().await? {
             if lbl.label_type == "user" {
                 user_label_cache.insert(lbl.name.clone(), lbl.id.clone());
             }
@@ -1171,7 +1169,7 @@ impl SyncSource for GmailImapSyncSource {
                         continue;
                     };
                     let existing = find_local_message_for_imap_uid(
-                        state,
+                        &sync_store,
                         &folder_state.uid_to_message_id,
                         &selected_mailbox,
                         uid_validity,
@@ -1188,7 +1186,7 @@ impl SyncSource for GmailImapSyncSource {
 
                     let skip_labels = pending_local_touches.get(&existing.id);
                     if apply_fetched_metadata_delta(
-                        state,
+                        &sync_store,
                         &existing,
                         &fetch,
                         &selected_mailbox,
@@ -1214,17 +1212,14 @@ impl SyncSource for GmailImapSyncSource {
                     }
                     let local_id = folder_state.uid_to_message_id.remove(&v_uid);
                     let existing = match local_id {
-                        Some(id) => state.store.get_message(&id).await?,
+                        Some(id) => sync_store.get_message(&id).await?,
                         None => {
                             let fallback_id = format!(
                                 "imap:{}:{}:{v_uid}",
                                 selected_mailbox,
                                 uid_validity.unwrap_or(0)
                             );
-                            state
-                                .store
-                                .find_message_by_upstream_id(&fallback_id)
-                                .await?
+                            sync_store.find_message_by_upstream_id(&fallback_id).await?
                         }
                     };
                     let Some(existing) = existing else {
@@ -1233,7 +1228,7 @@ impl SyncSource for GmailImapSyncSource {
 
                     if multi_folder && !selected_mailbox.eq_ignore_ascii_case("[Gmail]/All Mail") {
                         if let Some(folder_lbl) = resolve_folder_label_id(
-                            state,
+                            &sync_store,
                             &selected_mailbox,
                             &archive_mailbox,
                             &mut user_label_cache,
@@ -1242,9 +1237,8 @@ impl SyncSource for GmailImapSyncSource {
                         .await?
                             && existing.label_ids.iter().any(|l| l == &folder_lbl)
                         {
-                            state
-                                .store
-                                .modify_synced_message_labels(&existing.id, &[], &[folder_lbl])
+                            sync_store
+                                .modify_message_labels(&existing.id, &[], &[folder_lbl])
                                 .await?;
                             report.messages_updated += 1;
                         }
@@ -1335,7 +1329,7 @@ impl SyncSource for GmailImapSyncSource {
                         }
 
                         let label_set = collect_labels_from_fetch(
-                            state,
+                            &sync_store,
                             &fetch,
                             &selected_mailbox,
                             &archive_mailbox,
@@ -1416,7 +1410,7 @@ impl SyncSource for GmailImapSyncSource {
                 if still_tracked.contains(candidate_id.as_str()) {
                     continue;
                 }
-                if let Some(msg) = state.store.get_message(&candidate_id).await?
+                if let Some(msg) = sync_store.get_message(&candidate_id).await?
                     && let Some(ref up_id) = msg.upstream_gmail_id
                     && state.delete_message_by_upstream_id(up_id).await?
                 {
@@ -2232,7 +2226,7 @@ async fn reconcile_without_condstore(
 }
 
 async fn find_local_message_for_imap_uid(
-    state: &AppState,
+    sync_store: &SyncStore,
     uid_map: &BTreeMap<u32, String>,
     selected_mailbox: &str,
     uid_validity: Option<u32>,
@@ -2241,12 +2235,12 @@ async fn find_local_message_for_imap_uid(
 ) -> AppResult<Option<StoredMessage>> {
     if let Some(gm_id) = gmail_msg_id {
         let hex_id = format!("{gm_id:x}");
-        if let Some(msg) = state.store.find_message_by_upstream_id(&hex_id).await? {
+        if let Some(msg) = sync_store.find_message_by_upstream_id(&hex_id).await? {
             return Ok(Some(msg));
         }
     }
     if let Some(local_id) = uid_map.get(&uid)
-        && let Some(msg) = state.store.get_message(local_id).await?
+        && let Some(msg) = sync_store.get_message(local_id).await?
     {
         return Ok(Some(msg));
     }
@@ -2255,7 +2249,7 @@ async fn find_local_message_for_imap_uid(
         selected_mailbox,
         uid_validity.unwrap_or(0)
     );
-    state.store.find_message_by_upstream_id(&fallback_id).await
+    sync_store.find_message_by_upstream_id(&fallback_id).await
 }
 
 pub(crate) fn is_loopback_imap_host(host: &str) -> bool {

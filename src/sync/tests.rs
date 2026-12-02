@@ -926,3 +926,275 @@ async fn test_gmail_imap_sync_negotiates_utf8_accept_for_native_utf8_labels() {
 
     let _ = shutdown_tx.send(true);
 }
+
+#[test]
+fn mutation_origin_serde_and_parsing_round_trip() {
+    use std::str::FromStr;
+
+    use crate::storage::{HistoryEventKind, MutationOrigin, StoredHistoryEntry};
+
+    assert_eq!(MutationOrigin::Local.as_str(), "local");
+    assert_eq!(MutationOrigin::Sync.as_str(), "sync");
+    assert_eq!(MutationOrigin::Local.to_string(), "local");
+    assert_eq!(MutationOrigin::Sync.to_string(), "sync");
+
+    assert_eq!(
+        serde_json::to_string(&MutationOrigin::Local).unwrap(),
+        "\"local\""
+    );
+    assert_eq!(
+        serde_json::to_string(&MutationOrigin::Sync).unwrap(),
+        "\"sync\""
+    );
+    assert_eq!(
+        serde_json::from_str::<MutationOrigin>("\"local\"").unwrap(),
+        MutationOrigin::Local
+    );
+    assert_eq!(
+        serde_json::from_str::<MutationOrigin>("\"sync\"").unwrap(),
+        MutationOrigin::Sync
+    );
+
+    assert_eq!(
+        MutationOrigin::from_str("local").unwrap(),
+        MutationOrigin::Local
+    );
+    assert_eq!(
+        MutationOrigin::from_str(" SYNC ").unwrap(),
+        MutationOrigin::Sync
+    );
+    assert!(MutationOrigin::from_str("invalid").is_err());
+
+    assert_eq!(MutationOrigin::from_str_lossy("sync"), MutationOrigin::Sync);
+    assert_eq!(MutationOrigin::from_str_lossy("SYNC"), MutationOrigin::Sync);
+    assert_eq!(
+        MutationOrigin::from_str_lossy("local"),
+        MutationOrigin::Local
+    );
+    assert_eq!(
+        MutationOrigin::from_str_lossy("unknown"),
+        MutationOrigin::Local
+    );
+
+    // Wire compatibility: omitted `source` defaults to `MutationOrigin::Local`.
+    let legacy_json = json!({
+        "history_id": 7,
+        "kind": "messageAdded",
+        "message_id": "m1",
+        "thread_id": "t1",
+        "label_ids": ["INBOX"]
+    });
+    let decoded: StoredHistoryEntry = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(decoded.kind, HistoryEventKind::MessageAdded);
+    assert_eq!(decoded.source, MutationOrigin::Local);
+}
+
+#[tokio::test]
+async fn sync_store_stamps_sync_origin_and_never_echoes_on_bidirectional_push() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use async_trait::async_trait;
+
+    use crate::{
+        AppState,
+        error::AppResult,
+        resend::HttpResendClient,
+        storage::{
+            HistoryListQuery, MailStore, MemoryStore, MutationOrigin, NewLabelInput, SqliteStore,
+            SyncState,
+        },
+        sync::{LocalMutation, PullReport, PushReport, SyncSource, run_sync_source},
+    };
+
+    struct RecordingSyncSource {
+        pushed_batches: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl SyncSource for RecordingSyncSource {
+        fn provider_name(&self) -> &'static str {
+            "test_echo_guard"
+        }
+
+        fn account_key(&self, _config: &Config) -> String {
+            "test_echo_guard:agent@example.com".to_string()
+        }
+
+        async fn pull(
+            &self,
+            state: &AppState,
+            _sync_state: &mut SyncState,
+            _opts: &SyncRunOptions,
+        ) -> AppResult<PullReport> {
+            let sync_store = state.sync_store();
+
+            // 1. Custom label + synced message + label modify + trash + untrash + label delete.
+            let custom = sync_store
+                .upsert_upstream_label(NewLabelInput {
+                    name: "UpstreamTag".to_string(),
+                    upstream_label_id: Some("Label_up_1".to_string()),
+                    ..Default::default()
+                })
+                .await?;
+            let raw = b"From: alice@example.com\r\nTo: agent@example.com\r\nSubject: Synced\r\nMessage-ID: <sync-1@example.com>\r\n\r\nHello\r\n".to_vec();
+            let input = parse_raw_to_new_message_input(
+                raw,
+                vec![LABEL_INBOX.to_string(), custom.id.clone()],
+                None,
+                "gmail_api",
+                Some("up_msg_1".to_string()),
+                Some("up_thr_1".to_string()),
+                false,
+                false,
+            );
+            let upserted = sync_store.upsert_synced_message(input).await?;
+            sync_store
+                .modify_message_labels(&upserted.message.id, &[LABEL_STARRED.to_string()], &[])
+                .await?;
+            sync_store.trash_message(&upserted.message.id).await?;
+            sync_store.untrash_message(&upserted.message.id).await?;
+            sync_store.delete_label(&custom.id).await?;
+
+            // 2. Draft create + update + delete via SyncStore.
+            let d_raw1 =
+                b"From: agent@example.com\r\nTo: bob@example.com\r\nSubject: Draft 1\r\n\r\nV1\r\n"
+                    .to_vec();
+            let d_in1 = parse_raw_to_new_message_input(
+                d_raw1,
+                vec![],
+                None,
+                "gmail_api",
+                Some("up_draft_msg_1".to_string()),
+                None,
+                false,
+                false,
+            );
+            let draft = sync_store.create_draft(d_in1).await?;
+
+            let d_raw2 =
+                b"From: agent@example.com\r\nTo: bob@example.com\r\nSubject: Draft 2\r\n\r\nV2\r\n"
+                    .to_vec();
+            let d_in2 = parse_raw_to_new_message_input(
+                d_raw2,
+                vec![],
+                None,
+                "gmail_api",
+                Some("up_draft_msg_2".to_string()),
+                None,
+                false,
+                false,
+            );
+            let _ = sync_store.update_draft(&draft.id, d_in2).await?;
+            assert!(sync_store.delete_draft(&draft.id).await?);
+
+            // 3. Delete synced message by upstream ID.
+            let _ = sync_store.delete_message_by_upstream_id("up_msg_1").await?;
+
+            Ok(PullReport {
+                messages_added: 1,
+                messages_deleted: 1,
+                ..Default::default()
+            })
+        }
+
+        async fn push_changes(
+            &self,
+            _state: &AppState,
+            changes: &[LocalMutation],
+        ) -> AppResult<PushReport> {
+            if !changes.is_empty() {
+                self.pushed_batches
+                    .fetch_add(changes.len(), Ordering::SeqCst);
+            }
+            Ok(PushReport {
+                messages_pushed: changes.len() as u64,
+            })
+        }
+    }
+
+    let backends: Vec<(&str, Arc<dyn MailStore>)> = vec![
+        ("memory", Arc::new(MemoryStore::new("agent@example.com"))),
+        (
+            "sqlite",
+            Arc::new(SqliteStore::open_in_memory("agent@example.com").unwrap()),
+        ),
+    ];
+
+    for (name, store) in backends {
+        let mut cfg = Config::for_test();
+        cfg.sync_bidirectional = true;
+        let state = AppState::with_backends(
+            cfg,
+            store.clone(),
+            Arc::new(HttpResendClient::new("https://api.resend.com", None)),
+        );
+
+        // Seed an initial checkpoint at history_id = 1 so every subsequent event is evaluated for pushback.
+        store
+            .save_sync_state(SyncState {
+                account_key: "test_echo_guard:agent@example.com".to_string(),
+                provider: "test_echo_guard".to_string(),
+                last_pushed_history_id: Some(1),
+                status: "idle".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let pushed_batches = Arc::new(AtomicUsize::new(0));
+        let source = RecordingSyncSource {
+            pushed_batches: Arc::clone(&pushed_batches),
+        };
+
+        // Pass 1: pull executes every SyncStore mutation method.
+        let r1 = run_sync_source(&state, &source, SyncRunOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r1.messages_pushed, 0, "{name}: pass 1 must push 0 echoes");
+
+        // Verify EVERY history event generated during pull carries MutationOrigin::Sync.
+        let hist = store
+            .list_history(&HistoryListQuery {
+                start_history_id: 1,
+                max_results: 200,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            hist.entries.len() >= 8,
+            "{name}: expected >= 8 sync history events, got {}",
+            hist.entries.len()
+        );
+        assert!(
+            hist.entries
+                .iter()
+                .all(|e| e.source == MutationOrigin::Sync),
+            "{name}: every SyncStore mutation must record MutationOrigin::Sync, got {:?}",
+            hist.entries
+        );
+
+        // Reset checkpoint back to 1 and run pass 2: even if a retry re-scans all pull history,
+        // MutationOrigin::Sync prevents ANY pushback echo!
+        let mut st = store
+            .get_sync_state("test_echo_guard:agent@example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        st.last_pushed_history_id = Some(1);
+        store.save_sync_state(st).await.unwrap();
+
+        let r2 = run_sync_source(&state, &source, SyncRunOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r2.messages_pushed, 0, "{name}: pass 2 must push 0 echoes");
+        assert_eq!(
+            pushed_batches.load(Ordering::SeqCst),
+            0,
+            "{name}: SyncStore writes must never trigger push_changes"
+        );
+    }
+}

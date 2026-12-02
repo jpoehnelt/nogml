@@ -18,7 +18,7 @@ use nogml::{
         AiSearchQuery, AiThreadQuery, ApprovalStatus, AuditLogQuery, ContactDirection,
         ContactInteraction, ContactPatch, ContactQuery, DnsRecord, DnsRecordPurpose,
         DomainProviderKind, DomainStatus, DomainUpdate, HistoryEventKind, HistoryListQuery,
-        InboxRuleActions, InboxRulePatch, MailStore, MemoryStore, MessageListQuery,
+        InboxRuleActions, InboxRulePatch, MailStore, MemoryStore, MessageListQuery, MutationOrigin,
         NewAttachmentInput, NewAuditLogEntry, NewDomainInput, NewInboxRule, NewLabelInput,
         NewMessageInput, NewPendingApprovalInput, NewScheduledSend, ScheduledSendStatus,
         SqliteStore, SyncState, TriagePatch, UpdateLabelInput, UpsertOutcomeKind,
@@ -1095,26 +1095,26 @@ async fn contract_upsert_dedup_settings_watch_sync_state(store: Arc<dyn MailStor
     assert!(
         src_entries
             .iter()
-            .any(|e| e.kind == HistoryEventKind::MessageAdded && e.source == "sync"),
-        "upsert_synced_message must record source='sync', got {src_entries:?}"
+            .any(|e| e.kind == HistoryEventKind::MessageAdded && e.source == MutationOrigin::Sync),
+        "upsert_synced_message must record source=Sync, got {src_entries:?}"
     );
     assert!(
         src_entries
             .iter()
-            .any(|e| e.kind == HistoryEventKind::LabelAdded && e.source == "sync"),
-        "modify_synced_message_labels must record source='sync', got {src_entries:?}"
+            .any(|e| e.kind == HistoryEventKind::LabelAdded && e.source == MutationOrigin::Sync),
+        "modify_synced_message_labels must record source=Sync, got {src_entries:?}"
     );
     assert!(
         src_entries
             .iter()
-            .any(|e| e.kind == HistoryEventKind::LabelRemoved && e.source == "local"),
-        "local modify_message_labels must record source='local', got {src_entries:?}"
+            .any(|e| e.kind == HistoryEventKind::LabelRemoved && e.source == MutationOrigin::Local),
+        "local modify_message_labels must record source=Local, got {src_entries:?}"
     );
     assert!(
-        src_entries
-            .iter()
-            .any(|e| e.kind == HistoryEventKind::MessageDeleted && e.source == "sync"),
-        "delete_message_by_upstream_id must record source='sync', got {src_entries:?}"
+        src_entries.iter().any(|e| {
+            e.kind == HistoryEventKind::MessageDeleted && e.source == MutationOrigin::Sync
+        }),
+        "delete_message_by_upstream_id must record source=Sync, got {src_entries:?}"
     );
 
     // 5. Settings round-trip
