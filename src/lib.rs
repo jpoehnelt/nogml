@@ -567,6 +567,13 @@ impl AppState {
         self.events.mailbox_id()
     }
 
+    /// Return a [`crate::sync::SyncStore`] handle over `self.store` whose write methods
+    /// unconditionally stamp `MutationOrigin::Sync` so upstream pull code cannot accidentally
+    /// record local history mutations and trigger bidirectional echo loops.
+    pub fn sync_store(&self) -> crate::sync::SyncStore {
+        crate::sync::SyncStore::new(Arc::clone(&self.store))
+    }
+
     /// Returns `true` when this `AppState` is scoped to the server's primary mailbox.
     pub fn is_primary_mailbox(&self) -> bool {
         self.mailbox_id()
@@ -1012,12 +1019,12 @@ impl AppState {
         &self,
         upstream_id: &str,
     ) -> AppResult<Option<StoredMessage>> {
-        let att_ids = match self.store.find_message_by_upstream_id(upstream_id).await? {
+        let sync_store = self.sync_store();
+        let att_ids = match sync_store.find_message_by_upstream_id(upstream_id).await? {
             Some(existing) => self.collect_external_attachment_ids(&existing.id).await,
             None => Vec::new(),
         };
-        let removed = self
-            .store
+        let removed = sync_store
             .delete_message_by_upstream_id(upstream_id)
             .await?;
         if let Some(ref msg) = removed {
@@ -1117,6 +1124,22 @@ impl AppState {
         Ok(deleted)
     }
 
+    /// Atomically delete a draft during upstream sync pull via [`crate::sync::SyncStore`]
+    /// (recording `MutationOrigin::Sync`) and clean up external blobs and `SearchIndex`.
+    pub async fn delete_synced_draft(&self, draft_id: &str) -> AppResult<bool> {
+        let sync_store = self.sync_store();
+        let existing = sync_store.get_draft(draft_id).await?;
+        let att_ids = match existing.as_ref() {
+            Some(d) => self.collect_external_attachment_ids(&d.message.id).await,
+            None => Vec::new(),
+        };
+        let deleted = sync_store.delete_draft(draft_id).await?;
+        if deleted && let Some(ref d) = existing {
+            let _ = self.post_delete_message(&d.message.id, &att_ids).await;
+        }
+        Ok(deleted)
+    }
+
     /// Update a draft in `MailStore`, remove external blobs and search index entry for the
     /// replaced draft message, and mirror/index the new draft message.
     pub async fn update_draft(
@@ -1130,6 +1153,32 @@ impl AppState {
             None => Vec::new(),
         };
         let updated = self.store.update_draft(draft_id, input).await?;
+        if let Some(prev) = old
+            && prev.message.id != updated.message.id
+        {
+            let _ = self
+                .post_delete_message(&prev.message.id, &old_att_ids)
+                .await;
+        }
+        self.post_store_message(&updated.message).await?;
+        Ok(updated)
+    }
+
+    /// Update a draft during upstream sync pull via [`crate::sync::SyncStore`]
+    /// (recording `MutationOrigin::Sync`), cleaning up external blobs for the replaced message
+    /// and mirroring/indexing the replacement.
+    pub async fn update_synced_draft(
+        &self,
+        draft_id: &str,
+        input: crate::storage::NewMessageInput,
+    ) -> AppResult<crate::storage::StoredDraft> {
+        let sync_store = self.sync_store();
+        let old = sync_store.get_draft(draft_id).await?;
+        let old_att_ids = match old.as_ref() {
+            Some(d) => self.collect_external_attachment_ids(&d.message.id).await,
+            None => Vec::new(),
+        };
+        let updated = sync_store.update_draft(draft_id, input).await?;
         if let Some(prev) = old
             && prev.message.id != updated.message.id
         {

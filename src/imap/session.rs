@@ -37,6 +37,7 @@ use crate::{
             parse_imap_search_date, parse_sequence_set, read_command_with_limits, read_crlf_line,
             read_crlf_line_into, sanitize_imap_text, seq_set_contains,
         },
+        snapshot::MailboxSnapshot,
         sort_thread::{
             SortMessageItem, ThreadAlgorithm, ThreadMessageItem, extract_base_subject,
             extract_base_subject_with_flag, extract_first_mailbox, extract_references_list,
@@ -195,7 +196,7 @@ impl AsyncWrite for ImapStream {
 struct SelectedState {
     mailbox: String,
     read_only: bool,
-    snapshot: Vec<ImapMessageEntry>,
+    snapshot: MailboxSnapshot,
 }
 
 #[derive(Debug, Clone)]
@@ -1843,18 +1844,19 @@ impl ImapSession {
             self.condstore_enabled = true;
         }
 
-        let entries = self.state.store.imap_list_messages(&info.name).await?;
+        let snapshot =
+            MailboxSnapshot::from_entries(self.state.store.imap_list_messages(&info.name).await?);
         let highest_modseq = self.state.store.current_history_id().await?.max(1);
-        let first_unseen = entries
-            .iter()
-            .find(|m| m.label_ids.iter().any(|l| l == LABEL_UNREAD))
-            .map(|m| m.seq);
+        let first_unseen = snapshot
+            .iter_entries()
+            .find(|(_, m)| m.label_ids.iter().any(|l| l == LABEL_UNREAD))
+            .map(|(seq, _)| seq);
 
         let mut out = String::new();
         if was_selected && self.qresync_enabled {
             out.push_str("* OK [CLOSED] Previous mailbox closed\r\n");
         }
-        out.push_str(&format!("* {} EXISTS\r\n", entries.len()));
+        out.push_str(&format!("* {} EXISTS\r\n", snapshot.len()));
         out.push_str("* 0 RECENT\r\n");
         if let Some(seq) = first_unseen {
             out.push_str(&format!(
@@ -1886,7 +1888,7 @@ impl ImapSession {
         if let Some(qresync) = qresync_param
             && qresync.uid_validity == info.uid_validity
         {
-            let existing_uids: HashSet<u32> = entries.iter().map(|e| e.uid).collect();
+            let existing_uids: HashSet<u32> = snapshot.uids().iter().copied().collect();
             let mut vanished = self
                 .state
                 .store
@@ -1904,7 +1906,7 @@ impl ImapSession {
                 out.push_str(&format!("* VANISHED (EARLIER) {uid_set}\r\n"));
             }
 
-            for entry in &entries {
+            for (seq, entry) in snapshot.iter_entries() {
                 if entry.modseq() <= qresync.last_modseq {
                     continue;
                 }
@@ -1915,8 +1917,7 @@ impl ImapSession {
                 }
                 let flags_str = format_imap_flags(entry);
                 out.push_str(&format!(
-                    "* {} FETCH (UID {} FLAGS ({flags_str}) MODSEQ ({}))\r\n",
-                    entry.seq,
+                    "* {seq} FETCH (UID {} FLAGS ({flags_str}) MODSEQ ({}))\r\n",
                     entry.uid,
                     entry.modseq()
                 ));
@@ -1934,7 +1935,7 @@ impl ImapSession {
         self.auth = AuthState::Selected(SelectedState {
             mailbox: info.name,
             read_only: effective_read_only,
-            snapshot: entries,
+            snapshot,
         });
         write_flush(stream, out.as_bytes()).await?;
         Ok(())
@@ -2535,14 +2536,7 @@ impl ImapSession {
             .await?;
             return Ok(());
         };
-        let snap_max_uid = sel.snapshot.last().map(|e| e.uid).unwrap_or(0);
-        // If the client gave explicit UIDs without `*`, parse them even if snapshot was empty.
-        let parse_max = if uid_spec.contains('*') {
-            snap_max_uid
-        } else {
-            snap_max_uid.max(1)
-        };
-        let ranges = match parse_sequence_set(&uid_spec, parse_max) {
+        let ranges = match sel.snapshot.parse_uid_expunge_ranges(&uid_spec) {
             Ok(r) => r,
             Err(err) => {
                 let safe_err = sanitize_imap_text(&err.to_string());
@@ -2600,44 +2594,29 @@ impl ImapSession {
             );
         }
 
-        // Diff `sel.snapshot` against the fresh mailbox listing so every removed message
+        // Reconcile `sel.snapshot` against the fresh mailbox listing so every removed message
         // (including concurrent deletions) is reported in strict RFC 3501 sequence order.
         let new_entries = self.state.store.imap_list_messages(&sel.mailbox).await?;
-        let remaining_ids: HashSet<&str> =
-            new_entries.iter().map(|e| e.message_id.as_str()).collect();
-        let mut removed_seqs: Vec<u32> = sel
-            .snapshot
-            .iter()
-            .filter(|old| !remaining_ids.contains(old.message_id.as_str()))
-            .map(|old| old.seq)
-            .collect();
-        let removed_uids: Vec<u32> = sel
-            .snapshot
-            .iter()
-            .filter(|old| !remaining_ids.contains(old.message_id.as_str()))
-            .map(|old| old.uid)
-            .collect();
-        removed_seqs.sort_unstable();
+        let mut updated_snapshot = sel.snapshot;
+        let diff = updated_snapshot.reconcile(new_entries);
 
         let mut out = String::new();
         if self.qresync_enabled {
             // RFC 7162 Section 3.2.10: emit VANISHED instead of EXPUNGE when QRESYNC is enabled.
-            if !removed_uids.is_empty() {
-                let uid_set = format_sequence_set(&removed_uids);
+            if !diff.vanished_uids.is_empty() {
+                let uid_set = format_sequence_set(&diff.vanished_uids);
                 out.push_str(&format!("* VANISHED {uid_set}\r\n"));
             }
         } else {
-            for (removed_so_far, pre_seq) in removed_seqs.iter().enumerate() {
-                let adjusted = pre_seq.saturating_sub(removed_so_far as u32).max(1);
-                out.push_str(&format!("* {adjusted} EXPUNGE\r\n"));
+            for seq in &diff.expunged_seqs {
+                out.push_str(&format!("* {seq} EXPUNGE\r\n"));
             }
         }
-        let after_expunge_count = sel.snapshot.len().saturating_sub(removed_seqs.len());
-        if new_entries.len() > after_expunge_count {
-            out.push_str(&format!("* {} EXISTS\r\n", new_entries.len()));
+        if let Some(exists) = diff.new_exists {
+            out.push_str(&format!("* {exists} EXISTS\r\n"));
         }
         if let AuthState::Selected(ref mut s) = self.auth {
-            s.snapshot = new_entries;
+            s.snapshot = updated_snapshot;
         }
 
         out.push_str(&format!("{tag} OK EXPUNGE completed\r\n"));
@@ -2784,10 +2763,10 @@ impl ImapSession {
             slice = &slice[2..];
         }
 
-        // RFC 3501 §5.2: resolve sequence numbers strictly against `sel.snapshot` without
+        // RFC 3501 Section 5.2: resolve sequence numbers strictly against `sel.snapshot` without
         // overwriting the snapshot or shifting sequence numbers of concurrently deleted messages.
-        let max_seq = sel.snapshot.len() as u32;
-        let max_uid = sel.snapshot.last().map(|e| e.uid).unwrap_or(0);
+        let max_seq = sel.snapshot.max_seq();
+        let max_uid = sel.snapshot.max_uid();
         let mut criteria = match parse_search_criteria(slice, max_seq, max_uid) {
             Ok(c) => c,
             Err(err) => {
@@ -2820,13 +2799,13 @@ impl ImapSession {
         let mut max_matched_modseq: u64 = 0;
         let now_ms = Utc::now().timestamp_millis();
 
-        for snap_entry in &sel.snapshot {
-            let Some(live_entry) = live_by_id.get(&snap_entry.message_id) else {
+        for (seq, snap_entry) in sel.snapshot.iter_entries() {
+            let Some(effective) = sel
+                .snapshot
+                .resolve_live_entry(seq, snap_entry.uid, &live_by_id)
+            else {
                 continue;
             };
-            let mut effective = live_entry.clone();
-            effective.seq = snap_entry.seq;
-            effective.uid = snap_entry.uid;
 
             let full_msg = if needs_full_msg {
                 let mut loaded = self.state.store.get_message(&snap_entry.message_id).await?;
@@ -2957,8 +2936,8 @@ impl ImapSession {
             return Ok(());
         }
 
-        let max_seq = sel.snapshot.len() as u32;
-        let max_uid = sel.snapshot.last().map(|e| e.uid).unwrap_or(0);
+        let max_seq = sel.snapshot.max_seq();
+        let max_uid = sel.snapshot.max_uid();
         let mut search_criteria = match parse_search_criteria(&args[2..], max_seq, max_uid) {
             Ok(c) => c,
             Err(err) => {
@@ -2985,13 +2964,13 @@ impl ImapSession {
 
         let mut matched_items: Vec<SortMessageItem> = Vec::new();
         let now_ms = Utc::now().timestamp_millis();
-        for snap_entry in &sel.snapshot {
-            let Some(live_entry) = live_by_id.get(&snap_entry.message_id) else {
+        for (seq, snap_entry) in sel.snapshot.iter_entries() {
+            let Some(effective) = sel
+                .snapshot
+                .resolve_live_entry(seq, snap_entry.uid, &live_by_id)
+            else {
                 continue;
             };
-            let mut effective = live_entry.clone();
-            effective.seq = snap_entry.seq;
-            effective.uid = snap_entry.uid;
 
             let mut raw_hydrated = false;
             let mut full_msg = if needs_full_for_search {
@@ -3136,8 +3115,8 @@ impl ImapSession {
             return Ok(());
         }
 
-        let max_seq = sel.snapshot.len() as u32;
-        let max_uid = sel.snapshot.last().map(|e| e.uid).unwrap_or(0);
+        let max_seq = sel.snapshot.max_seq();
+        let max_uid = sel.snapshot.max_uid();
         let mut search_criteria = match parse_search_criteria(&args[2..], max_seq, max_uid) {
             Ok(c) => c,
             Err(err) => {
@@ -3162,13 +3141,13 @@ impl ImapSession {
 
         let mut matched_items: Vec<ThreadMessageItem> = Vec::new();
         let now_ms = Utc::now().timestamp_millis();
-        for snap_entry in &sel.snapshot {
-            let Some(live_entry) = live_by_id.get(&snap_entry.message_id) else {
+        for (seq, snap_entry) in sel.snapshot.iter_entries() {
+            let Some(effective) = sel
+                .snapshot
+                .resolve_live_entry(seq, snap_entry.uid, &live_by_id)
+            else {
                 continue;
             };
-            let mut effective = live_entry.clone();
-            effective.seq = snap_entry.seq;
-            effective.uid = snap_entry.uid;
 
             let mut raw_hydrated = false;
             let mut full_msg = if needs_full_for_search {
@@ -3280,15 +3259,10 @@ impl ImapSession {
             FetchModifiers::default()
         };
 
-        // RFC 3501 §5.2: resolve client sequence numbers strictly against `sel.snapshot`.
+        // RFC 3501 Section 5.2: resolve client sequence numbers strictly against `sel.snapshot`.
         let seq_spec = args[0].as_str_lossy().unwrap_or_default();
-        let max_val = if is_uid {
-            sel.snapshot.last().map(|e| e.uid).unwrap_or(0)
-        } else {
-            sel.snapshot.len() as u32
-        };
-        let ranges = match parse_sequence_set(&seq_spec, max_val) {
-            Ok(r) => r,
+        let targets = match sel.snapshot.resolve_set(&seq_spec, is_uid) {
+            Ok(t) => t,
             Err(err) => {
                 let safe_err = sanitize_imap_text(&err.to_string());
                 write_flush(stream, format!("{tag} BAD {safe_err}\r\n").as_bytes()).await?;
@@ -3329,9 +3303,11 @@ impl ImapSession {
                 .store
                 .imap_vanished_uids(&sel.mailbox, since)
                 .await?;
-            let vanished_max = max_val.max(vanished.last().copied().unwrap_or(0));
-            let vanished_ranges =
-                parse_sequence_set(&seq_spec, vanished_max).unwrap_or_else(|_| ranges.clone());
+            let vanished_max = sel
+                .snapshot
+                .max_uid()
+                .max(vanished.last().copied().unwrap_or(0));
+            let vanished_ranges = parse_sequence_set(&seq_spec, vanished_max).unwrap_or_default();
             vanished.retain(|uid| {
                 !existing_uids.contains(uid) && seq_set_contains(&vanished_ranges, *uid)
             });
@@ -3367,22 +3343,12 @@ impl ImapSession {
 
         let mut updated_snapshot = sel.snapshot.clone();
 
-        for (idx, snap_entry) in sel.snapshot.iter().enumerate() {
-            let key = if is_uid {
-                snap_entry.uid
-            } else {
-                snap_entry.seq
-            };
-            if !seq_set_contains(&ranges, key) {
-                continue;
-            }
-            let Some(live_entry) = live_by_id.get(&snap_entry.message_id) else {
+        for (seq, uid) in targets {
+            let Some(mut current_entry) = sel.snapshot.resolve_live_entry(seq, uid, &live_by_id)
+            else {
                 // Concurrently deleted: skip without shifting sequence numbers.
                 continue;
             };
-            let mut current_entry = live_entry.clone();
-            current_entry.seq = snap_entry.seq;
-            current_entry.uid = snap_entry.uid;
 
             if let Some(since) = modifiers.changed_since
                 && current_entry.modseq() <= since
@@ -3430,7 +3396,13 @@ impl ImapSession {
                 current_entry.history_id = updated.history_id.max(1);
                 current_entry.is_answered = updated.is_answered;
                 current_entry.is_deleted = updated.is_deleted;
-                updated_snapshot[idx] = current_entry.clone();
+                updated_snapshot.update_entry_state(
+                    uid,
+                    current_entry.label_ids.clone(),
+                    current_entry.history_id,
+                    current_entry.is_answered,
+                    current_entry.is_deleted,
+                );
                 marked_seen_now = true;
             }
 
@@ -3556,15 +3528,10 @@ impl ImapSession {
             return Ok(());
         }
 
-        // RFC 3501 §5.2: resolve sequence numbers strictly against `sel.snapshot`.
+        // RFC 3501 Section 5.2: resolve sequence numbers strictly against `sel.snapshot`.
         let seq_spec = args[0].as_str_lossy().unwrap_or_default();
-        let max_val = if is_uid {
-            sel.snapshot.last().map(|e| e.uid).unwrap_or(0)
-        } else {
-            sel.snapshot.len() as u32
-        };
-        let ranges = match parse_sequence_set(&seq_spec, max_val) {
-            Ok(r) => r,
+        let targets = match sel.snapshot.resolve_set(&seq_spec, is_uid) {
+            Ok(t) => t,
             Err(err) => {
                 let safe_err = sanitize_imap_text(&err.to_string());
                 write_flush(stream, format!("{tag} BAD {safe_err}\r\n").as_bytes()).await?;
@@ -3590,7 +3557,7 @@ impl ImapSession {
                 .handle_store_xgm_labels(
                     tag,
                     &sel,
-                    &ranges,
+                    &targets,
                     label_action,
                     silent,
                     unchanged_since,
@@ -3647,15 +3614,11 @@ impl ImapSession {
         let mut updated_snapshot = sel.snapshot.clone();
         let mut modified_ids: Vec<u32> = Vec::new();
 
-        for (idx, snap_entry) in sel.snapshot.iter().enumerate() {
-            let key = if is_uid {
-                snap_entry.uid
-            } else {
-                snap_entry.seq
-            };
-            if !seq_set_contains(&ranges, key) {
+        for (seq, uid) in targets {
+            let Some(snap_entry) = sel.snapshot.entry_for_uid(uid) else {
                 continue;
-            }
+            };
+            let key = if is_uid { uid } else { seq };
 
             // Atomic CAS against fresh DB `history_id` + skip concurrently deleted messages.
             let updated = match self
@@ -3701,12 +3664,18 @@ impl ImapSession {
                 );
             }
 
-            let mut new_entry = snap_entry.clone();
-            new_entry.label_ids = updated.label_ids;
-            new_entry.history_id = updated.history_id.max(1);
-            new_entry.is_answered = updated.is_answered;
-            new_entry.is_deleted = updated.is_deleted;
-            updated_snapshot[idx] = new_entry.clone();
+            let Some(new_entry) = updated_snapshot
+                .update_entry_state(
+                    uid,
+                    updated.label_ids,
+                    updated.history_id.max(1),
+                    updated.is_answered,
+                    updated.is_deleted,
+                )
+                .cloned()
+            else {
+                continue;
+            };
 
             if !silent {
                 let flags_str = format_imap_flags(&new_entry);
@@ -3750,7 +3719,7 @@ impl ImapSession {
         &mut self,
         tag: &str,
         sel: &SelectedState,
-        ranges: &[(u32, u32)],
+        targets: &[(u32, u32)],
         action: ImapFlagAction,
         silent: bool,
         unchanged_since: Option<u64>,
@@ -3904,15 +3873,11 @@ impl ImapSession {
         let mut updated_snapshot = sel.snapshot.clone();
         let mut modified_ids: Vec<u32> = Vec::new();
 
-        for (idx, snap_entry) in sel.snapshot.iter().enumerate() {
-            let key = if is_uid {
-                snap_entry.uid
-            } else {
-                snap_entry.seq
-            };
-            if !seq_set_contains(ranges, key) {
+        for &(seq, uid) in targets {
+            let Some(snap_entry) = sel.snapshot.entry_for_uid(uid) else {
                 continue;
-            }
+            };
+            let key = if is_uid { uid } else { seq };
 
             // Atomic CAS against fresh DB `history_id` + skip concurrently deleted messages.
             let updated = match self
@@ -3958,12 +3923,18 @@ impl ImapSession {
                 );
             }
 
-            let mut new_entry = snap_entry.clone();
-            new_entry.label_ids = updated.label_ids;
-            new_entry.history_id = updated.history_id.max(1);
-            new_entry.is_answered = updated.is_answered;
-            new_entry.is_deleted = updated.is_deleted;
-            updated_snapshot[idx] = new_entry.clone();
+            let Some(new_entry) = updated_snapshot
+                .update_entry_state(
+                    uid,
+                    updated.label_ids,
+                    updated.history_id.max(1),
+                    updated.is_answered,
+                    updated.is_deleted,
+                )
+                .cloned()
+            else {
+                continue;
+            };
 
             if !silent {
                 let labels_str = format_xgm_labels_with_utf8(
@@ -4050,16 +4021,11 @@ impl ImapSession {
             return Ok(());
         }
 
-        // RFC 3501 §5.2: resolve sequence numbers strictly against `sel.snapshot`.
+        // RFC 3501 Section 5.2: resolve sequence numbers strictly against `sel.snapshot`.
         let seq_spec = args[0].as_str_lossy().unwrap_or_default();
         let dst_mailbox = normalize_mailbox_name(&args[1].as_str_lossy().unwrap_or_default());
-        let max_val = if is_uid {
-            sel.snapshot.last().map(|e| e.uid).unwrap_or(0)
-        } else {
-            sel.snapshot.len() as u32
-        };
-        let ranges = match parse_sequence_set(&seq_spec, max_val) {
-            Ok(r) => r,
+        let targets = match sel.snapshot.resolve_set(&seq_spec, is_uid) {
+            Ok(t) => t,
             Err(err) => {
                 let safe_err = sanitize_imap_text(&err.to_string());
                 write_flush(stream, format!("{tag} BAD {safe_err}\r\n").as_bytes()).await?;
@@ -4067,10 +4033,9 @@ impl ImapSession {
             }
         };
 
-        let matched: Vec<&ImapMessageEntry> = sel
-            .snapshot
+        let matched: Vec<&ImapMessageEntry> = targets
             .iter()
-            .filter(|e| seq_set_contains(&ranges, if is_uid { e.uid } else { e.seq }))
+            .filter_map(|&(_, uid)| sel.snapshot.entry_for_uid(uid))
             .collect();
         let msg_ids: Vec<String> = matched.iter().map(|e| e.message_id.clone()).collect();
 
@@ -4128,38 +4093,23 @@ impl ImapSession {
                 out.push_str(&format!("* OK {code} Moved\r\n"));
             }
             let new_entries = self.state.store.imap_list_messages(&sel.mailbox).await?;
-            let remaining: HashSet<&str> =
-                new_entries.iter().map(|e| e.message_id.as_str()).collect();
-            let mut removed_seqs: Vec<u32> = sel
-                .snapshot
-                .iter()
-                .filter(|e| !remaining.contains(e.message_id.as_str()))
-                .map(|e| e.seq)
-                .collect();
-            let removed_uids: Vec<u32> = sel
-                .snapshot
-                .iter()
-                .filter(|e| !remaining.contains(e.message_id.as_str()))
-                .map(|e| e.uid)
-                .collect();
-            removed_seqs.sort_unstable();
+            let mut updated_snapshot = sel.snapshot;
+            let diff = updated_snapshot.reconcile(new_entries);
             if self.qresync_enabled {
-                if !removed_uids.is_empty() {
-                    let uid_set = format_sequence_set(&removed_uids);
+                if !diff.vanished_uids.is_empty() {
+                    let uid_set = format_sequence_set(&diff.vanished_uids);
                     out.push_str(&format!("* VANISHED {uid_set}\r\n"));
                 }
             } else {
-                for (idx, pre_seq) in removed_seqs.iter().enumerate() {
-                    let adj = pre_seq.saturating_sub(idx as u32).max(1);
-                    out.push_str(&format!("* {adj} EXPUNGE\r\n"));
+                for seq in &diff.expunged_seqs {
+                    out.push_str(&format!("* {seq} EXPUNGE\r\n"));
                 }
             }
-            let after_expunge_count = sel.snapshot.len().saturating_sub(removed_seqs.len());
-            if new_entries.len() > after_expunge_count {
-                out.push_str(&format!("* {} EXISTS\r\n", new_entries.len()));
+            if let Some(exists) = diff.new_exists {
+                out.push_str(&format!("* {exists} EXISTS\r\n"));
             }
             if let AuthState::Selected(ref mut s) = self.auth {
-                s.snapshot = new_entries;
+                s.snapshot = updated_snapshot;
             }
             out.push_str(&format!("{tag} OK MOVE completed\r\n"));
             write_flush(stream, out.as_bytes()).await?;
@@ -4249,76 +4199,50 @@ impl ImapSession {
             _ => return Ok(()),
         };
         let new_entries = self.state.store.imap_list_messages(&sel.mailbox).await?;
+        let mut updated_snapshot = sel.snapshot;
+        let diff = updated_snapshot.reconcile(new_entries);
         let mut out = String::new();
 
-        // 1. Emit EXPUNGE for messages no longer in the mailbox.
-        let new_by_id: HashMap<&str, &ImapMessageEntry> = new_entries
-            .iter()
-            .map(|e| (e.message_id.as_str(), e))
-            .collect();
-        let mut removed_seqs: Vec<u32> = sel
-            .snapshot
-            .iter()
-            .filter(|old| !new_by_id.contains_key(old.message_id.as_str()))
-            .map(|old| old.seq)
-            .collect();
-        let removed_uids: Vec<u32> = sel
-            .snapshot
-            .iter()
-            .filter(|old| !new_by_id.contains_key(old.message_id.as_str()))
-            .map(|old| old.uid)
-            .collect();
-        removed_seqs.sort_unstable();
+        // 1. Emit EXPUNGE / VANISHED for messages no longer in the mailbox.
         if self.qresync_enabled {
-            if !removed_uids.is_empty() {
-                let uid_set = format_sequence_set(&removed_uids);
+            if !diff.vanished_uids.is_empty() {
+                let uid_set = format_sequence_set(&diff.vanished_uids);
                 out.push_str(&format!("* VANISHED {uid_set}\r\n"));
             }
         } else {
-            for (idx, pre_seq) in removed_seqs.iter().enumerate() {
-                let adj = pre_seq.saturating_sub(idx as u32).max(1);
-                out.push_str(&format!("* {adj} EXPUNGE\r\n"));
+            for seq in &diff.expunged_seqs {
+                out.push_str(&format!("* {seq} EXPUNGE\r\n"));
             }
         }
 
-        let after_expunge_count = sel.snapshot.len().saturating_sub(removed_seqs.len());
-        if new_entries.len() > after_expunge_count {
-            out.push_str(&format!("* {} EXISTS\r\n", new_entries.len()));
+        // 2. Emit EXISTS when new messages arrived since the previous snapshot.
+        if let Some(exists) = diff.new_exists {
+            out.push_str(&format!("* {exists} EXISTS\r\n"));
         }
 
-        // 2. Emit flag updates for existing messages whose flags changed.
-        let old_by_id: HashMap<&str, &ImapMessageEntry> = sel
-            .snapshot
-            .iter()
-            .map(|e| (e.message_id.as_str(), e))
-            .collect();
-        for entry in &new_entries {
-            if let Some(old) = old_by_id.get(entry.message_id.as_str()) {
-                let old_flags = format_imap_flags(old);
-                let new_flags = format_imap_flags(entry);
-                if old_flags != new_flags {
-                    if self.qresync_enabled {
-                        out.push_str(&format!(
-                            "* {} FETCH (UID {} FLAGS ({new_flags}) MODSEQ ({}))\r\n",
-                            entry.seq,
-                            entry.uid,
-                            entry.modseq()
-                        ));
-                    } else if self.condstore_enabled {
-                        out.push_str(&format!(
-                            "* {} FETCH (FLAGS ({new_flags}) MODSEQ ({}))\r\n",
-                            entry.seq,
-                            entry.modseq()
-                        ));
-                    } else {
-                        out.push_str(&format!("* {} FETCH (FLAGS ({new_flags}))\r\n", entry.seq));
-                    }
-                }
+        // 3. Emit flag updates for surviving messages whose flags changed.
+        for entry in &diff.flag_updates {
+            let new_flags = format_imap_flags(entry);
+            if self.qresync_enabled {
+                out.push_str(&format!(
+                    "* {} FETCH (UID {} FLAGS ({new_flags}) MODSEQ ({}))\r\n",
+                    entry.seq,
+                    entry.uid,
+                    entry.modseq()
+                ));
+            } else if self.condstore_enabled {
+                out.push_str(&format!(
+                    "* {} FETCH (FLAGS ({new_flags}) MODSEQ ({}))\r\n",
+                    entry.seq,
+                    entry.modseq()
+                ));
+            } else {
+                out.push_str(&format!("* {} FETCH (FLAGS ({new_flags}))\r\n", entry.seq));
             }
         }
 
         if let AuthState::Selected(ref mut s) = self.auth {
-            s.snapshot = new_entries;
+            s.snapshot = updated_snapshot;
         }
 
         if !out.is_empty() {

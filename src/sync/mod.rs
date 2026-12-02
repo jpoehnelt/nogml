@@ -13,6 +13,7 @@ mod tests;
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
     time::Duration,
 };
 
@@ -32,13 +33,223 @@ use crate::{
     filter::{FilterDecision, InboundMessage, apply_filter_labels},
     models::{LABEL_DRAFT, LABEL_INBOX, LABEL_SENT, LABEL_TRASH, LABEL_UNREAD, SyncStatusResponse},
     storage::{
-        HISTORY_SOURCE_SYNC, HistoryEventKind, HistoryListQuery, NewMessageInput, SyncState,
-        UpsertOutcome, UpsertOutcomeKind,
+        DraftListPage, HistoryEventKind, HistoryListPage, HistoryListQuery, MailStore,
+        MessageListPage, MessageListQuery, MutationOrigin, NewLabelInput, NewMessageInput,
+        StoredDraft, StoredLabel, StoredMessage, StoredThreadDetail, SyncState, UpsertOutcome,
+        UpsertOutcomeKind,
     },
 };
 
 pub use gmail_api::GmailApiSyncSource;
 pub use gmail_imap::GmailImapSyncSource;
+
+/// Echo-loop-safe storage facade for upstream sync pull operations.
+///
+/// Wraps an `Arc<dyn MailStore>` and exposes only read/metadata methods plus write
+/// methods that unconditionally stamp [`MutationOrigin::Sync`] onto recorded history
+/// events. Pull code using `SyncStore` cannot accidentally emit `MutationOrigin::Local`
+/// history events and trigger bidirectional pushback echo loops.
+#[derive(Clone)]
+pub struct SyncStore {
+    inner: Arc<dyn MailStore>,
+}
+
+impl SyncStore {
+    /// Wrap a [`MailStore`] so all exposed mutation methods record [`MutationOrigin::Sync`].
+    pub fn new(store: Arc<dyn MailStore>) -> Self {
+        Self { inner: store }
+    }
+
+    /// Normalized mailbox identifier scoped on the underlying store.
+    pub fn mailbox_id(&self) -> &str {
+        self.inner.mailbox_id()
+    }
+
+    // --- Sync-stamped write operations (MutationOrigin::Sync only) ---
+
+    pub async fn upsert_synced_message(&self, input: NewMessageInput) -> AppResult<UpsertOutcome> {
+        self.inner.upsert_synced_message(input).await
+    }
+
+    pub async fn modify_message_labels(
+        &self,
+        id: &str,
+        add_labels: &[String],
+        remove_labels: &[String],
+    ) -> AppResult<StoredMessage> {
+        self.inner
+            .modify_message_labels_with_origin(id, add_labels, remove_labels, MutationOrigin::Sync)
+            .await
+    }
+
+    pub async fn trash_message(&self, id: &str) -> AppResult<StoredMessage> {
+        self.inner
+            .trash_message_with_origin(id, MutationOrigin::Sync)
+            .await
+    }
+
+    pub async fn untrash_message(&self, id: &str) -> AppResult<StoredMessage> {
+        self.inner
+            .untrash_message_with_origin(id, MutationOrigin::Sync)
+            .await
+    }
+
+    pub async fn update_synced_message_flags(
+        &self,
+        id: &str,
+        is_answered: bool,
+        is_deleted: bool,
+    ) -> AppResult<Option<StoredMessage>> {
+        self.inner
+            .update_synced_message_flags(id, is_answered, is_deleted)
+            .await
+    }
+
+    pub async fn create_draft(&self, message: NewMessageInput) -> AppResult<StoredDraft> {
+        self.inner
+            .create_draft_with_origin(message, MutationOrigin::Sync)
+            .await
+    }
+
+    pub async fn update_draft(
+        &self,
+        draft_id: &str,
+        message: NewMessageInput,
+    ) -> AppResult<StoredDraft> {
+        self.inner
+            .update_draft_with_origin(draft_id, message, MutationOrigin::Sync)
+            .await
+    }
+
+    pub async fn delete_draft(&self, draft_id: &str) -> AppResult<bool> {
+        self.inner
+            .delete_draft_with_origin(draft_id, MutationOrigin::Sync)
+            .await
+    }
+
+    pub async fn delete_message_by_upstream_id(
+        &self,
+        upstream_gmail_id: &str,
+    ) -> AppResult<Option<StoredMessage>> {
+        self.inner
+            .delete_message_by_upstream_id(upstream_gmail_id)
+            .await
+    }
+
+    pub async fn upsert_upstream_label(&self, input: NewLabelInput) -> AppResult<StoredLabel> {
+        self.inner.upsert_upstream_label(input).await
+    }
+
+    pub async fn delete_label(&self, id: &str) -> AppResult<()> {
+        self.inner
+            .delete_label_with_origin(id, MutationOrigin::Sync)
+            .await
+    }
+
+    pub async fn set_message_upstream_ids(
+        &self,
+        id: &str,
+        upstream_gmail_id: &str,
+        upstream_thread_id: Option<&str>,
+    ) -> AppResult<Option<StoredMessage>> {
+        self.inner
+            .set_message_upstream_ids(id, upstream_gmail_id, upstream_thread_id)
+            .await
+    }
+
+    pub async fn link_message_upstream_id(
+        &self,
+        message_id: &str,
+        upstream_gmail_id: &str,
+        upstream_thread_id: Option<&str>,
+    ) -> AppResult<bool> {
+        self.inner
+            .link_message_upstream_id(message_id, upstream_gmail_id, upstream_thread_id)
+            .await
+    }
+
+    pub async fn set_label_upstream_id(
+        &self,
+        id: &str,
+        upstream_label_id: &str,
+    ) -> AppResult<Option<StoredLabel>> {
+        self.inner
+            .set_label_upstream_id(id, upstream_label_id)
+            .await
+    }
+
+    pub async fn save_sync_state(&self, state: SyncState) -> AppResult<()> {
+        self.inner.save_sync_state(state).await
+    }
+
+    pub async fn put_sync_metadata(&self, key: &str, value_json: &str) -> AppResult<()> {
+        self.inner.put_sync_metadata(key, value_json).await
+    }
+
+    // --- Read-only queries ---
+
+    pub async fn current_history_id(&self) -> AppResult<u64> {
+        self.inner.current_history_id().await
+    }
+
+    pub async fn list_history(&self, query: &HistoryListQuery) -> AppResult<HistoryListPage> {
+        self.inner.list_history(query).await
+    }
+
+    pub async fn get_message(&self, id: &str) -> AppResult<Option<StoredMessage>> {
+        self.inner.get_message(id).await
+    }
+
+    pub async fn list_messages(&self, query: &MessageListQuery) -> AppResult<MessageListPage> {
+        self.inner.list_messages(query).await
+    }
+
+    pub async fn get_thread(&self, thread_id: &str) -> AppResult<Option<StoredThreadDetail>> {
+        self.inner.get_thread(thread_id).await
+    }
+
+    pub async fn get_draft(&self, id: &str) -> AppResult<Option<StoredDraft>> {
+        self.inner.get_draft(id).await
+    }
+
+    pub async fn list_drafts(&self, query: &MessageListQuery) -> AppResult<DraftListPage> {
+        self.inner.list_drafts(query).await
+    }
+
+    pub async fn list_labels(&self) -> AppResult<Vec<StoredLabel>> {
+        self.inner.list_labels().await
+    }
+
+    pub async fn get_label(&self, id: &str) -> AppResult<Option<StoredLabel>> {
+        self.inner.get_label(id).await
+    }
+
+    pub async fn find_message_by_upstream_id(
+        &self,
+        upstream_gmail_id: &str,
+    ) -> AppResult<Option<StoredMessage>> {
+        self.inner
+            .find_message_by_upstream_id(upstream_gmail_id)
+            .await
+    }
+
+    pub async fn find_message_by_rfc_message_id(
+        &self,
+        rfc822_message_id: &str,
+    ) -> AppResult<Option<StoredMessage>> {
+        self.inner
+            .find_message_by_rfc_message_id(rfc822_message_id)
+            .await
+    }
+
+    pub async fn get_sync_state(&self, account_key: &str) -> AppResult<Option<SyncState>> {
+        self.inner.get_sync_state(account_key).await
+    }
+
+    pub async fn get_sync_metadata(&self, key: &str) -> AppResult<Option<String>> {
+        self.inner.get_sync_metadata(key).await
+    }
+}
 
 /// Kind of local mutation to push back to an upstream account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,18 +364,14 @@ pub(crate) async fn apply_sync_inbound_filter(
     state: &AppState,
     input: &mut NewMessageInput,
 ) -> AppResult<bool> {
+    let sync_store = state.sync_store();
     if let Some(ref uid) = input.upstream_gmail_id
-        && state
-            .store
-            .find_message_by_upstream_id(uid)
-            .await?
-            .is_some()
+        && sync_store.find_message_by_upstream_id(uid).await?.is_some()
     {
         return Ok(true);
     }
     if let Some(ref mid) = input.rfc822_message_id
-        && state
-            .store
+        && sync_store
             .find_message_by_rfc_message_id(mid)
             .await?
             .is_some()
@@ -227,7 +434,8 @@ pub async fn ingest_synced_message(
         return Ok(None);
     }
 
-    let mut outcome = state.store.upsert_synced_message(input).await?;
+    let sync_store = state.sync_store();
+    let mut outcome = sync_store.upsert_synced_message(input).await?;
     match outcome.kind {
         UpsertOutcomeKind::Inserted => {
             report.messages_added += 1;
@@ -539,7 +747,7 @@ async fn collect_local_mutations(
     let mut by_msg: HashMap<String, PendingMutation> = HashMap::new();
 
     for entry in entries {
-        if entry.source == HISTORY_SOURCE_SYNC {
+        if entry.source == MutationOrigin::Sync {
             // Skip upstream-originated sync writes so retries never echo pulled rows back upstream.
             continue;
         }
@@ -686,7 +894,7 @@ async fn resolve_pull_conflicts(
     let mut pulled_labels: HashMap<String, HashSet<String>> = HashMap::new();
 
     for ev in pull_events {
-        if ev.source != HISTORY_SOURCE_SYNC {
+        if ev.source != MutationOrigin::Sync {
             // Concurrent local mutations occurring during `pull()` are NOT upstream pull conflicts.
             continue;
         }
@@ -775,7 +983,7 @@ async fn compute_next_pushed_history_id(
     if let Some(first_local_hid) = range_events
         .iter()
         .filter(|e| {
-            e.source != HISTORY_SOURCE_SYNC
+            e.source != MutationOrigin::Sync
                 && !(skip_draft_mutations && e.label_ids.iter().any(|l| l == LABEL_DRAFT))
         })
         .map(|e| e.history_id)
@@ -801,7 +1009,7 @@ pub(crate) async fn pending_local_label_touches(
     let entries = load_mutation_history_range(state, after_hid, cur_hid).await?;
     let mut touched: HashMap<String, HashSet<String>> = HashMap::new();
     for entry in entries {
-        if entry.source == HISTORY_SOURCE_SYNC {
+        if entry.source == MutationOrigin::Sync {
             continue;
         }
         match entry.kind {

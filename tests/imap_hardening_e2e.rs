@@ -1047,3 +1047,141 @@ async fn lazy_fetch_external_search_failed_select_cas_escaping_embedded_rfc822_a
 
     let _ = shutdown_tx.send(true);
 }
+
+#[tokio::test]
+async fn mailbox_snapshot_sequence_stability_across_arrivals_and_expunge_noop_boundaries() {
+    let dir = TempDir::new().unwrap();
+    let cfg = make_test_config(dir.path());
+    let store = Arc::new(SqliteStore::open(&cfg.db_path, &cfg.user_email).unwrap());
+    let state = AppState::with_backends(cfg, store.clone(), Arc::new(NoopResendClient));
+
+    let msg1 = seed_raw_message(
+        &state,
+        "INBOX",
+        "From: a@example.com\r\nSubject: Msg One\r\n\r\nBody 1\r\n",
+        None,
+    )
+    .await;
+    let msg2 = seed_raw_message(
+        &state,
+        "INBOX",
+        "From: b@example.com\r\nSubject: Msg Two\r\n\r\nBody 2\r\n",
+        None,
+    )
+    .await;
+
+    let (addr, shutdown_tx) = spawn_plain_imap(state.clone(), None).await;
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut reader = BufReader::new(tcp);
+    let _greeting = read_line_timeout(&mut reader).await.unwrap();
+
+    let _ = send_cmd(
+        &mut reader,
+        "B1",
+        r#"LOGIN "agent@example.com" "secret-admin-pass""#,
+    )
+    .await;
+    let sel = send_cmd(&mut reader, "B2", "SELECT INBOX").await;
+    assert!(sel.iter().any(|l| l.trim() == "* 2 EXISTS"));
+
+    // Out-of-band concurrent arrival (UID 3) AND out-of-band deletion of msg1 (UID 1).
+    let _msg3 = seed_raw_message(
+        &state,
+        "INBOX",
+        "From: c@example.com\r\nSubject: Msg Three\r\n\r\nBody 3\r\n",
+        None,
+    )
+    .await;
+    assert!(store.delete_message(&msg1.id).await.unwrap());
+
+    // Before NOOP/EXPUNGE, `1:*` MUST remain frozen at seq 1..2:
+    // - seq 1 (deleted msg1) is skipped
+    // - seq 2 STILL addresses msg2 (UID 2), NOT newly arrived msg3 (UID 3)
+    // - msg3 (UID 3) is NOT exposed in FETCH 1:*, SEARCH ALL, SORT, or STORE 2.
+    let fetch_all = send_cmd(&mut reader, "B3", "FETCH 1:* (UID)").await;
+    assert!(
+        fetch_all.iter().any(|l| l.trim() == "* 2 FETCH (UID 2)"),
+        "FETCH 1:* must keep msg2 at seq 2, got {fetch_all:?}"
+    );
+    assert!(
+        !fetch_all.iter().any(|l| l.contains("UID 3")),
+        "FETCH 1:* must not leak unannounced arrival UID 3 before NOOP/EXPUNGE, got {fetch_all:?}"
+    );
+
+    let search_all = send_cmd(&mut reader, "B4", "SEARCH ALL").await;
+    assert!(
+        search_all.iter().any(|l| l.trim() == "* SEARCH 2"),
+        "SEARCH ALL must return frozen seq 2 only, got {search_all:?}"
+    );
+
+    let sort_all = send_cmd(&mut reader, "B5", "SORT (ARRIVAL) UTF-8 ALL").await;
+    assert!(
+        sort_all.iter().any(|l| l.trim() == "* SORT 2"),
+        "SORT must return frozen seq 2 only, got {sort_all:?}"
+    );
+
+    // Mark msg2 \\Deleted at its frozen sequence number 2.
+    let store_del = send_cmd(&mut reader, "B6", r#"STORE 2 +FLAGS (\Deleted)"#).await;
+    assert!(
+        store_del
+            .iter()
+            .any(|l| l.starts_with("* 2 FETCH (FLAGS (")),
+        "STORE 2 must report frozen seq 2, got {store_del:?}"
+    );
+    let msg2_fresh = store.get_message(&msg2.id).await.unwrap().unwrap();
+    assert!(msg2_fresh.is_deleted, "STORE 2 must target msg2");
+
+    // Explicit EXPUNGE boundary: flushes both out-of-band removal of msg1 (seq 1) and
+    // newly expunged msg2 (adjusted seq 1), then announces newly arrived msg3 (* 1 EXISTS)!
+    let exp = send_cmd(&mut reader, "B7", "EXPUNGE").await;
+    let expunge_lines: Vec<&str> = exp
+        .iter()
+        .map(String::as_str)
+        .filter(|l| l.trim().ends_with(" EXPUNGE"))
+        .collect();
+    assert_eq!(
+        expunge_lines.len(),
+        2,
+        "EXPUNGE must emit 2 EXPUNGE lines (msg1 and msg2), got {exp:?}"
+    );
+    assert!(
+        exp.iter().any(|l| l.trim() == "* 1 EXISTS"),
+        "EXPUNGE must announce * 1 EXISTS for newly arrived msg3, got {exp:?}"
+    );
+
+    // Now seq 1 addresses msg3 (UID 3)!
+    let f1 = send_cmd(&mut reader, "B8", "FETCH 1 (UID)").await;
+    assert!(
+        f1.iter().any(|l| l.trim() == "* 1 FETCH (UID 3)"),
+        "after EXPUNGE boundary, seq 1 must resolve to UID 3, got {f1:?}"
+    );
+
+    // Another out-of-band arrival (UID 4) stays hidden until explicit NOOP boundary.
+    let _msg4 = seed_raw_message(
+        &state,
+        "INBOX",
+        "From: d@example.com\r\nSubject: Msg Four\r\n\r\nBody 4\r\n",
+        None,
+    )
+    .await;
+    let fetch_pre_noop = send_cmd(&mut reader, "B9", "FETCH 1:* (UID)").await;
+    assert!(
+        !fetch_pre_noop.iter().any(|l| l.contains("UID 4")),
+        "UID 4 must stay hidden before NOOP, got {fetch_pre_noop:?}"
+    );
+
+    let noop = send_cmd(&mut reader, "B10", "NOOP").await;
+    assert!(
+        noop.iter().any(|l| l.trim() == "* 2 EXISTS"),
+        "NOOP must announce * 2 EXISTS for UID 4, got {noop:?}"
+    );
+    let fetch_post_noop = send_cmd(&mut reader, "B11", "FETCH 2 (UID)").await;
+    assert!(
+        fetch_post_noop
+            .iter()
+            .any(|l| l.trim() == "* 2 FETCH (UID 4)"),
+        "after NOOP boundary, seq 2 must resolve to UID 4, got {fetch_post_noop:?}"
+    );
+
+    let _ = shutdown_tx.send(true);
+}

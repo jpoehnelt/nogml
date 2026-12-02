@@ -30,10 +30,10 @@ use crate::{
     storage::{
         AiMessagePage, AiSearchQuery, AiThreadPage, AiThreadQuery, DraftListPage, HistoryEventKind,
         HistoryListPage, HistoryListQuery, ImapMailboxInfo, ImapMessageEntry, MailStore,
-        MessageListPage, MessageListQuery, NewLabelInput, NewMessageInput, StoredAttachment,
-        StoredDraft, StoredHistoryEntry, StoredLabel, StoredMessage, StoredThreadDetail, SyncState,
-        ThreadListPage, TriagePatch, TriageResult, UpdateLabelInput, UpsertOutcome, UserSettings,
-        WatchSubscription,
+        MessageListPage, MessageListQuery, MutationOrigin, NewLabelInput, NewMessageInput,
+        StoredAttachment, StoredDraft, StoredHistoryEntry, StoredLabel, StoredMessage,
+        StoredThreadDetail, SyncState, ThreadListPage, TriagePatch, TriageResult, UpdateLabelInput,
+        UpsertOutcome, UserSettings, WatchSubscription,
     },
 };
 
@@ -231,7 +231,7 @@ impl MailStore for MockStore {
             thread_id,
             label_ids: input.label_ids,
             upstream_gmail_id: stored.upstream_gmail_id.clone(),
-            source: "local".to_string(),
+            source: MutationOrigin::Local,
         });
         s.messages.push(stored.clone());
         Ok(stored)
@@ -295,7 +295,7 @@ impl MailStore for MockStore {
                 thread_id: cloned.thread_id.clone(),
                 label_ids: add_labels.to_vec(),
                 upstream_gmail_id: cloned.upstream_gmail_id.clone(),
-                source: "local".to_string(),
+                source: MutationOrigin::Local,
             });
         }
         if !remove_labels.is_empty() {
@@ -306,7 +306,7 @@ impl MailStore for MockStore {
                 thread_id: cloned.thread_id.clone(),
                 label_ids: remove_labels.to_vec(),
                 upstream_gmail_id: cloned.upstream_gmail_id.clone(),
-                source: "local".to_string(),
+                source: MutationOrigin::Local,
             });
         }
         Ok(cloned)
@@ -345,7 +345,7 @@ impl MailStore for MockStore {
                 thread_id: m.thread_id,
                 label_ids: m.label_ids,
                 upstream_gmail_id: m.upstream_gmail_id,
-                source: "local".to_string(),
+                source: MutationOrigin::Local,
             });
         }
         s.messages.retain(|m| m.id != id);

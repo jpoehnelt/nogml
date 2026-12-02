@@ -33,23 +33,24 @@ use crate::{
         AuditLogQuery, ContactDirection, ContactInteraction, ContactPatch, ContactQuery,
         ContactRecord, DeliverabilityCounts, DeliverabilityEvent, DeliverabilityEventKind,
         DnsRecord, DomainDeliverabilityState, DomainProviderKind, DomainRecord, DomainStatus,
-        DomainUpdate, DraftListPage, HISTORY_SOURCE_LOCAL, HISTORY_SOURCE_SYNC, HistoryEventKind,
-        HistoryListPage, HistoryListQuery, IdempotencyRecord, ImapExpungedEntry, ImapFlagAction,
-        ImapFlagSet, ImapMailboxInfo, ImapMessageEntry, ImapStoreFlagsOutcome, InboxRule,
-        InboxRuleActions, InboxRulePatch, MAX_SQL_LIMIT, MailStore, MessageListPage,
-        MessageListQuery, NewAuditLogEntry, NewDeliverabilityEvent, NewDomainInput, NewInboxRule,
-        NewLabelInput, NewMessageInput, NewPendingApprovalInput, NewScheduledSend,
-        NewSuppressionInput, PendingApproval, ScheduledSend, ScheduledSendStatus, SnoozedThread,
-        StoredAttachment, StoredDraft, StoredHistoryEntry, StoredLabel, StoredMessage,
-        StoredThreadDetail, SuppressionEntry, SuppressionQuery, SuppressionReason,
-        SuppressionSource, SyncState, ThreadListPage, TriagePatch, TriageResult, UpdateLabelInput,
-        UpsertOutcome, UpsertOutcomeKind, UserSettings, WatchSubscription, apply_domain_update,
+        DomainUpdate, DraftListPage, HistoryEventKind, HistoryListPage, HistoryListQuery,
+        IdempotencyRecord, ImapExpungedEntry, ImapFlagAction, ImapFlagSet, ImapMailboxInfo,
+        ImapMessageEntry, ImapStoreFlagsOutcome, InboxRule, InboxRuleActions, InboxRulePatch,
+        MAX_SQL_LIMIT, MailStore, MessageListPage, MessageListQuery, MutationOrigin,
+        NewAuditLogEntry, NewDeliverabilityEvent, NewDomainInput, NewInboxRule, NewLabelInput,
+        NewMessageInput, NewPendingApprovalInput, NewScheduledSend, NewSuppressionInput,
+        PendingApproval, ScheduledSend, ScheduledSendStatus, SnoozedThread, StoredAttachment,
+        StoredDraft, StoredHistoryEntry, StoredLabel, StoredMessage, StoredThreadDetail,
+        SuppressionEntry, SuppressionQuery, SuppressionReason, SuppressionSource, SyncState,
+        ThreadListPage, TriagePatch, TriageResult, UpdateLabelInput, UpsertOutcome,
+        UpsertOutcomeKind, UserSettings, WatchSubscription, apply_domain_update,
         apply_inbox_rule_patch, clamp_sql_limit, compute_contact_is_vip, compute_xgm_label_delta,
-        format_history_page_token, normalize_and_validate_domain, normalize_contact_email,
-        normalize_deliverability_domain, normalize_domain_lookup_key, normalize_inbox_rule_actions,
-        normalize_optional_text, parse_history_page_token, parse_simple_email_address,
-        validate_and_normalize_contact_email, validate_and_normalize_suppression_email,
-        validate_deliverability_domain,
+        format_history_page_token,
+        migrations::{apply_sqlite_migrations, combined_sqlite_migrations_sql},
+        normalize_and_validate_domain, normalize_contact_email, normalize_deliverability_domain,
+        normalize_domain_lookup_key, normalize_inbox_rule_actions, normalize_optional_text,
+        parse_history_page_token, parse_simple_email_address, validate_and_normalize_contact_email,
+        validate_and_normalize_suppression_email, validate_deliverability_domain,
     },
 };
 
@@ -60,404 +61,6 @@ const TRASH_MAILBOX: &str = "[Gmail]/Trash";
 const SPAM_MAILBOX: &str = "[Gmail]/Spam";
 const STARRED_MAILBOX: &str = "[Gmail]/Starred";
 const IMPORTANT_MAILBOX: &str = "[Gmail]/Important";
-
-const SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS meta (
-    mailbox_id TEXT NOT NULL,
-    key TEXT NOT NULL,
-    int_val INTEGER,
-    text_val TEXT,
-    PRIMARY KEY (mailbox_id, key)
-);
-
-CREATE TABLE IF NOT EXISTS labels (
-    mailbox_id TEXT NOT NULL,
-    id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    label_type TEXT NOT NULL,
-    message_list_visibility TEXT,
-    label_list_visibility TEXT,
-    color_text TEXT,
-    color_background TEXT,
-    uid_validity INTEGER NOT NULL,
-    uid_next INTEGER NOT NULL DEFAULT 1,
-    upstream_label_id TEXT,
-    PRIMARY KEY (mailbox_id, id)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_labels_mailbox_name_nocase ON labels (mailbox_id, name COLLATE NOCASE);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_labels_mailbox_upstream
-    ON labels (mailbox_id, upstream_label_id) WHERE upstream_label_id IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS imap_meta (
-    mailbox_id TEXT NOT NULL,
-    mailbox_name TEXT NOT NULL,
-    uid_validity INTEGER NOT NULL,
-    uid_next INTEGER NOT NULL DEFAULT 1,
-    PRIMARY KEY (mailbox_id, mailbox_name)
-);
-
-CREATE TABLE IF NOT EXISTS imap_expunged_uids (
-    mailbox_id TEXT NOT NULL,
-    mailbox_key TEXT NOT NULL,
-    imap_uid INTEGER NOT NULL,
-    modseq INTEGER NOT NULL,
-    PRIMARY KEY (mailbox_id, mailbox_key, imap_uid)
-);
-CREATE INDEX IF NOT EXISTS idx_imap_expunged_mailbox_modseq
-    ON imap_expunged_uids (mailbox_id, mailbox_key, modseq);
-
-CREATE TABLE IF NOT EXISTS messages (
-    mailbox_id TEXT NOT NULL,
-    id TEXT NOT NULL,
-    thread_id TEXT NOT NULL,
-    raw_rfc2822 BLOB NOT NULL,
-    snippet TEXT NOT NULL,
-    history_id INTEGER NOT NULL,
-    internal_date_ms INTEGER NOT NULL,
-    size_estimate INTEGER NOT NULL,
-    subject TEXT NOT NULL,
-    from_addr TEXT NOT NULL,
-    to_addrs_json TEXT NOT NULL,
-    cc_addrs_json TEXT NOT NULL,
-    bcc_addrs_json TEXT NOT NULL,
-    text_body TEXT NOT NULL,
-    html_body TEXT,
-    has_attachments INTEGER NOT NULL DEFAULT 0,
-    rfc822_message_id TEXT,
-    rfc822_message_id_norm TEXT,
-    in_reply_to TEXT,
-    references_header TEXT,
-    resend_id TEXT,
-    delivery_status TEXT,
-    upstream_gmail_id TEXT,
-    upstream_thread_id TEXT,
-    source TEXT NOT NULL DEFAULT 'local',
-    all_mail_uid INTEGER NOT NULL,
-    is_answered INTEGER NOT NULL DEFAULT 0,
-    is_deleted INTEGER NOT NULL DEFAULT 0,
-    unsubscribe_json TEXT,
-    PRIMARY KEY (mailbox_id, id)
-);
-CREATE INDEX IF NOT EXISTS idx_messages_mailbox_thread_id
-    ON messages (mailbox_id, thread_id, internal_date_ms, id);
-CREATE INDEX IF NOT EXISTS idx_messages_mailbox_date_id
-    ON messages (mailbox_id, internal_date_ms DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_messages_mailbox_rfc822_norm
-    ON messages (mailbox_id, rfc822_message_id_norm);
-CREATE INDEX IF NOT EXISTS idx_messages_mailbox_resend_id
-    ON messages (mailbox_id, resend_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_mailbox_upstream_gmail
-    ON messages (mailbox_id, upstream_gmail_id) WHERE upstream_gmail_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_messages_mailbox_upstream_thread
-    ON messages (mailbox_id, upstream_thread_id);
-CREATE INDEX IF NOT EXISTS idx_messages_mailbox_all_mail_uid
-    ON messages (mailbox_id, all_mail_uid);
-
-CREATE TABLE IF NOT EXISTS message_labels (
-    mailbox_id TEXT NOT NULL,
-    message_id TEXT NOT NULL,
-    label_id TEXT NOT NULL,
-    imap_uid INTEGER NOT NULL,
-    PRIMARY KEY (mailbox_id, message_id, label_id),
-    FOREIGN KEY (mailbox_id, message_id) REFERENCES messages(mailbox_id, id) ON DELETE CASCADE,
-    FOREIGN KEY (mailbox_id, label_id) REFERENCES labels(mailbox_id, id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_message_labels_mailbox_label_uid
-    ON message_labels (mailbox_id, label_id, imap_uid);
-
-CREATE TABLE IF NOT EXISTS attachments (
-    mailbox_id TEXT NOT NULL,
-    id TEXT NOT NULL,
-    message_id TEXT NOT NULL,
-    part_id TEXT NOT NULL,
-    filename TEXT,
-    content_type TEXT NOT NULL,
-    content_id TEXT,
-    size_bytes INTEGER NOT NULL,
-    data BLOB NOT NULL,
-    PRIMARY KEY (mailbox_id, id),
-    FOREIGN KEY (mailbox_id, message_id) REFERENCES messages(mailbox_id, id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_attachments_mailbox_message_id
-    ON attachments (mailbox_id, message_id, part_id, id);
-
-CREATE TABLE IF NOT EXISTS drafts (
-    mailbox_id TEXT NOT NULL,
-    id TEXT NOT NULL,
-    message_id TEXT NOT NULL,
-    updated_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (mailbox_id, id),
-    UNIQUE (mailbox_id, message_id),
-    FOREIGN KEY (mailbox_id, message_id) REFERENCES messages(mailbox_id, id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_drafts_mailbox_updated
-    ON drafts (mailbox_id, updated_at_ms DESC, id DESC);
-
-CREATE TABLE IF NOT EXISTS history_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    mailbox_id TEXT NOT NULL,
-    history_id INTEGER NOT NULL,
-    kind TEXT NOT NULL,
-    message_id TEXT NOT NULL,
-    thread_id TEXT NOT NULL,
-    label_ids_json TEXT NOT NULL,
-    context_labels_json TEXT NOT NULL DEFAULT '[]',
-    upstream_gmail_id TEXT,
-    source TEXT NOT NULL DEFAULT 'local'
-);
-CREATE INDEX IF NOT EXISTS idx_history_events_mailbox_hid
-    ON history_events (mailbox_id, history_id, id);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-    mailbox_id UNINDEXED,
-    message_id UNINDEXED,
-    subject,
-    from_addr,
-    to_addrs,
-    cc_addrs,
-    text_body,
-    snippet,
-    tokenize = 'porter unicode61'
-);
-
-CREATE TABLE IF NOT EXISTS sync_state (
-    mailbox_id TEXT NOT NULL,
-    account_key TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    last_history_id TEXT,
-    imap_mailbox TEXT,
-    imap_uid_validity INTEGER,
-    imap_last_uid INTEGER,
-    imap_highest_modseq INTEGER,
-    imap_folder_states_json TEXT NOT NULL DEFAULT '{}',
-    last_sync_at_ms INTEGER,
-    last_full_sync_at_ms INTEGER,
-    status TEXT NOT NULL,
-    last_error TEXT,
-    messages_synced INTEGER NOT NULL DEFAULT 0,
-    last_pushed_history_id INTEGER,
-    messages_pushed INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (mailbox_id, account_key)
-);
-
-CREATE TABLE IF NOT EXISTS watch_state (
-    mailbox_id TEXT PRIMARY KEY,
-    topic_name TEXT NOT NULL,
-    label_ids_json TEXT NOT NULL,
-    label_filter_behavior TEXT NOT NULL,
-    history_id INTEGER NOT NULL,
-    expiration_ms INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS settings (
-    mailbox_id TEXT NOT NULL,
-    key TEXT NOT NULL,
-    value_json TEXT NOT NULL,
-    PRIMARY KEY (mailbox_id, key)
-);
-
-CREATE TABLE IF NOT EXISTS pending_approvals (
-    mailbox_id TEXT NOT NULL,
-    id TEXT NOT NULL,
-    status TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    requester_json TEXT,
-    outbound_message_json TEXT NOT NULL,
-    reply_to_message_id TEXT,
-    thread_id TEXT,
-    draft_id TEXT,
-    sent_message_id TEXT,
-    provider_message_id TEXT,
-    decided_by TEXT,
-    decision_note TEXT,
-    created_at_ms INTEGER NOT NULL,
-    expires_at_ms INTEGER NOT NULL,
-    decided_at_ms INTEGER,
-    PRIMARY KEY (mailbox_id, id)
-);
-CREATE INDEX IF NOT EXISTS idx_pending_approvals_mailbox_status_created
-    ON pending_approvals (mailbox_id, status, created_at_ms DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_pending_approvals_mailbox_created
-    ON pending_approvals (mailbox_id, created_at_ms DESC, id DESC);
-
-CREATE TABLE IF NOT EXISTS contacts (
-    mailbox_id TEXT NOT NULL,
-    email TEXT NOT NULL,
-    display_name TEXT,
-    domain TEXT NOT NULL,
-    sent_count INTEGER NOT NULL DEFAULT 0,
-    received_count INTEGER NOT NULL DEFAULT 0,
-    replied_by_me_count INTEGER NOT NULL DEFAULT 0,
-    first_seen_at_ms INTEGER NOT NULL,
-    last_seen_at_ms INTEGER NOT NULL,
-    last_replied_at_ms INTEGER,
-    is_vip INTEGER NOT NULL DEFAULT 0,
-    vip_override INTEGER,
-    notes TEXT,
-    PRIMARY KEY (mailbox_id, email)
-);
-CREATE INDEX IF NOT EXISTS idx_contacts_mailbox_vip_activity
-    ON contacts (mailbox_id, is_vip DESC, replied_by_me_count DESC, last_seen_at_ms DESC, email ASC);
-CREATE INDEX IF NOT EXISTS idx_contacts_mailbox_domain
-    ON contacts (mailbox_id, domain);
-
-CREATE TABLE IF NOT EXISTS thread_annotations (
-    mailbox_id TEXT NOT NULL,
-    thread_id TEXT NOT NULL,
-    summary TEXT,
-    needs_reply INTEGER,
-    waiting_on TEXT,
-    priority TEXT,
-    due_at_ms INTEGER,
-    extracted_json TEXT NOT NULL DEFAULT '{}',
-    updated_by TEXT,
-    updated_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (mailbox_id, thread_id)
-);
-CREATE INDEX IF NOT EXISTS idx_thread_annotations_mailbox_triage
-    ON thread_annotations (mailbox_id, needs_reply, waiting_on);
-
-CREATE TABLE IF NOT EXISTS idempotency_keys (
-    mailbox_id TEXT NOT NULL,
-    scope TEXT NOT NULL,
-    key TEXT NOT NULL,
-    response_json TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL,
-    expires_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (mailbox_id, scope, key)
-);
-CREATE INDEX IF NOT EXISTS idx_idempotency_keys_expires
-    ON idempotency_keys (mailbox_id, expires_at_ms);
-
-CREATE TABLE IF NOT EXISTS audit_log (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    id TEXT NOT NULL,
-    mailbox_id TEXT NOT NULL,
-    timestamp_ms INTEGER NOT NULL,
-    actor TEXT NOT NULL,
-    scopes_json TEXT NOT NULL,
-    channel TEXT NOT NULL,
-    action TEXT NOT NULL,
-    target_ids_json TEXT NOT NULL,
-    outcome TEXT NOT NULL,
-    detail TEXT,
-    UNIQUE (mailbox_id, id)
-);
-CREATE INDEX IF NOT EXISTS idx_audit_log_mailbox_ts_seq
-    ON audit_log (mailbox_id, timestamp_ms DESC, seq DESC);
-CREATE INDEX IF NOT EXISTS idx_audit_log_mailbox_lower_action_ts
-    ON audit_log (mailbox_id, LOWER(action), timestamp_ms DESC, seq DESC);
-CREATE INDEX IF NOT EXISTS idx_audit_log_mailbox_lower_actor_ts
-    ON audit_log (mailbox_id, LOWER(actor), timestamp_ms DESC, seq DESC);
-
-CREATE TABLE IF NOT EXISTS snoozed_threads (
-    mailbox_id TEXT NOT NULL,
-    thread_id TEXT NOT NULL,
-    snooze_until_ms INTEGER NOT NULL,
-    created_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (mailbox_id, thread_id)
-);
-CREATE INDEX IF NOT EXISTS idx_snoozed_threads_due
-    ON snoozed_threads (snooze_until_ms, mailbox_id, thread_id);
-CREATE INDEX IF NOT EXISTS idx_snoozed_threads_mailbox_due
-    ON snoozed_threads (mailbox_id, snooze_until_ms, thread_id);
-
-CREATE TABLE IF NOT EXISTS scheduled_sends (
-    mailbox_id TEXT NOT NULL,
-    id TEXT NOT NULL,
-    status TEXT NOT NULL,
-    send_at_ms INTEGER NOT NULL,
-    outbound_message_json TEXT NOT NULL,
-    reply_to_message_id TEXT,
-    thread_id TEXT,
-    sent_message_id TEXT,
-    provider_message_id TEXT,
-    last_error TEXT,
-    created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (mailbox_id, id)
-);
-CREATE INDEX IF NOT EXISTS idx_scheduled_sends_mailbox_status_send_at
-    ON scheduled_sends (mailbox_id, status, send_at_ms, id);
-CREATE INDEX IF NOT EXISTS idx_scheduled_sends_due_status
-    ON scheduled_sends (status, send_at_ms, mailbox_id, id);
-
-CREATE TABLE IF NOT EXISTS inbox_rules (
-    mailbox_id TEXT NOT NULL,
-    id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    match_query TEXT NOT NULL,
-    vip_only INTEGER NOT NULL DEFAULT 0,
-    actions_json TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (mailbox_id, id)
-);
-CREATE INDEX IF NOT EXISTS idx_inbox_rules_mailbox_created
-    ON inbox_rules (mailbox_id, created_at_ms ASC, id ASC);
-
-CREATE TABLE IF NOT EXISTS domains (
-    id TEXT PRIMARY KEY,
-    domain TEXT NOT NULL UNIQUE,
-    mailbox_id TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    provider_domain_id TEXT,
-    status TEXT NOT NULL,
-    dns_records_json TEXT NOT NULL,
-    dkim_verified INTEGER NOT NULL DEFAULT 0,
-    spf_verified INTEGER NOT NULL DEFAULT 0,
-    dmarc_verified INTEGER NOT NULL DEFAULT 0,
-    mx_verified INTEGER NOT NULL DEFAULT 0,
-    catch_all_mailbox TEXT,
-    created_at_ms INTEGER NOT NULL,
-    verified_at_ms INTEGER,
-    last_checked_at_ms INTEGER,
-    last_error TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_domains_mailbox_created
-    ON domains (mailbox_id, created_at_ms ASC, domain ASC);
-CREATE INDEX IF NOT EXISTS idx_domains_status
-    ON domains (status, domain);
-
-CREATE TABLE IF NOT EXISTS suppression_list (
-    email TEXT PRIMARY KEY,
-    reason TEXT NOT NULL,
-    source TEXT NOT NULL,
-    detail TEXT,
-    created_at_ms INTEGER NOT NULL,
-    expires_at_ms INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_suppression_list_created
-    ON suppression_list (created_at_ms DESC, email ASC);
-CREATE INDEX IF NOT EXISTS idx_suppression_list_reason_created
-    ON suppression_list (reason, created_at_ms DESC, email ASC);
-CREATE INDEX IF NOT EXISTS idx_suppression_list_expires
-    ON suppression_list (expires_at_ms);
-
-CREATE TABLE IF NOT EXISTS deliverability_events (
-    id TEXT PRIMARY KEY,
-    domain TEXT NOT NULL,
-    mailbox_id TEXT,
-    kind TEXT NOT NULL,
-    recipient TEXT,
-    provider TEXT,
-    detail TEXT,
-    created_at_ms INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_deliverability_events_domain_ts
-    ON deliverability_events (domain, created_at_ms DESC, kind);
-CREATE INDEX IF NOT EXISTS idx_deliverability_events_ts
-    ON deliverability_events (created_at_ms DESC);
-
-CREATE TABLE IF NOT EXISTS deliverability_domain_state (
-    domain TEXT PRIMARY KEY,
-    manually_paused INTEGER NOT NULL DEFAULT 0,
-    pause_reason TEXT,
-    resumed_at_ms INTEGER,
-    updated_at_ms INTEGER NOT NULL
-);
-"#;
 
 /// SQLite-backed implementation of [`MailStore`], partitioned by `mailbox_id`.
 #[derive(Clone)]
@@ -563,44 +166,7 @@ impl SqliteStore {
             migrate_v1_to_multi_mailbox(&mut conn, &self.mailbox_id)?;
         }
 
-        // Upgrade legacy non-unique case-insensitive label index if present.
-        let label_idx_sql: Option<String> = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_labels_mailbox_name_nocase'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_err)?;
-        if let Some(sql) = label_idx_sql
-            && !sql.to_ascii_uppercase().contains("UNIQUE")
-        {
-            conn.execute("DROP INDEX IF EXISTS idx_labels_mailbox_name_nocase", [])
-                .map_err(sql_err)?;
-        }
-
-        // Drop superseded non-functional audit indexes in favor of LOWER(action)/LOWER(actor).
-        conn.execute_batch(
-            "DROP INDEX IF EXISTS idx_audit_log_mailbox_action_ts;
-             DROP INDEX IF EXISTS idx_audit_log_mailbox_actor_ts;",
-        )
-        .map_err(sql_err)?;
-
-        conn.execute_batch(SCHEMA_SQL).map_err(sql_err)?;
-        ensure_column_exists(&conn, "messages", "unsubscribe_json", "TEXT")?;
-        ensure_column_exists(
-            &conn,
-            "history_events",
-            "source",
-            "TEXT NOT NULL DEFAULT 'local'",
-        )?;
-        ensure_column_exists(&conn, "sync_state", "imap_highest_modseq", "INTEGER")?;
-        ensure_column_exists(
-            &conn,
-            "sync_state",
-            "imap_folder_states_json",
-            "TEXT NOT NULL DEFAULT '{}'",
-        )?;
+        apply_sqlite_migrations(&mut conn)?;
         ensure_mailbox_seeded(&mut conn, &self.mailbox_id)?;
         if let Ok(mut seeded) = self.seeded_mailboxes.lock() {
             seeded.insert(self.mailbox_id.clone());
@@ -675,6 +241,7 @@ const MULTI_MAILBOX_TABLES: &[&str] = &[
     "watch_state",
     "settings",
     "pending_approvals",
+    "message_embeddings",
 ];
 
 fn needs_v1_multi_mailbox_migration(conn: &Connection) -> AppResult<bool> {
@@ -729,7 +296,8 @@ fn migrate_v1_to_multi_mailbox(conn: &mut Connection, default_mailbox: &str) -> 
         tx.execute("DROP TABLE IF EXISTS messages_fts", [])
             .map_err(sql_err)?;
 
-        tx.execute_batch(SCHEMA_SQL).map_err(sql_err)?;
+        tx.execute_batch(&combined_sqlite_migrations_sql())
+            .map_err(sql_err)?;
 
         if renamed.contains(&"meta") {
             tx.execute(
@@ -920,6 +488,17 @@ fn migrate_v1_to_multi_mailbox(conn: &mut Connection, default_mailbox: &str) -> 
                         reply_to_message_id, thread_id, draft_id, sent_message_id, provider_message_id,
                         decided_by, decision_note, created_at_ms, expires_at_ms, decided_at_ms
                  FROM pending_approvals__v1_legacy",
+                params![default_mailbox],
+            )
+            .map_err(sql_err)?;
+        }
+        if renamed.contains(&"message_embeddings") {
+            tx.execute(
+                "INSERT INTO message_embeddings (
+                    mailbox_id, message_id, model, dims, vector, updated_at_ms
+                 )
+                 SELECT ?1, message_id, model, dims, vector, updated_at_ms
+                 FROM message_embeddings__v1_legacy",
                 params![default_mailbox],
             )
             .map_err(sql_err)?;
@@ -1218,7 +797,7 @@ fn record_history_event(
     label_ids: &[String],
     context_labels: &[String],
     upstream_gmail_id: Option<&str>,
-    source: &str,
+    source: MutationOrigin,
 ) -> AppResult<()> {
     let labels_json = serde_json::to_string(label_ids)
         .map_err(|e| AppError::Storage(format!("JSON encode error: {e}")))?;
@@ -1236,7 +815,7 @@ fn record_history_event(
             labels_json,
             ctx_json,
             upstream_gmail_id,
-            source,
+            source.as_str(),
         ],
     )
     .map_err(sql_err)?;
@@ -1641,14 +1220,14 @@ fn insert_message_tx(
     mailbox_id: &str,
     input: NewMessageInput,
 ) -> AppResult<StoredMessage> {
-    insert_message_tx_with_source(tx, mailbox_id, input, HISTORY_SOURCE_LOCAL)
+    insert_message_tx_with_source(tx, mailbox_id, input, MutationOrigin::Local)
 }
 
 fn insert_message_tx_with_source(
     tx: &Transaction<'_>,
     mailbox_id: &str,
     input: NewMessageInput,
-    history_source: &str,
+    history_source: MutationOrigin,
 ) -> AppResult<StoredMessage> {
     let msg_id = input
         .id
@@ -1881,7 +1460,7 @@ fn modify_message_labels_resolved_tx(
         message_id,
         resolved_add,
         resolved_remove,
-        HISTORY_SOURCE_LOCAL,
+        MutationOrigin::Local,
     )
 }
 
@@ -1891,7 +1470,7 @@ fn modify_message_labels_resolved_tx_with_source(
     message_id: &str,
     resolved_add: &[String],
     resolved_remove: &[String],
-    history_source: &str,
+    history_source: MutationOrigin,
 ) -> AppResult<StoredMessage> {
     let mut msg = load_message_by_id(tx, mailbox_id, message_id)?
         .ok_or_else(|| AppError::NotFound(format!("Message not found: {message_id}")))?;
@@ -2016,14 +1595,14 @@ fn delete_message_tx(
     mailbox_id: &str,
     id: &str,
 ) -> AppResult<Option<StoredMessage>> {
-    delete_message_tx_with_source(tx, mailbox_id, id, HISTORY_SOURCE_LOCAL)
+    delete_message_tx_with_source(tx, mailbox_id, id, MutationOrigin::Local)
 }
 
 fn delete_message_tx_with_source(
     tx: &Transaction<'_>,
     mailbox_id: &str,
     id: &str,
-    history_source: &str,
+    history_source: MutationOrigin,
 ) -> AppResult<Option<StoredMessage>> {
     let Some(msg) = load_message_by_id(tx, mailbox_id, id)? else {
         return Ok(None);
@@ -3652,7 +3231,7 @@ impl MailStore for SqliteStore {
                         thread_id,
                         label_ids,
                         upstream_gmail_id,
-                        source,
+                        source: MutationOrigin::from_str_lossy(&source),
                     },
                 ));
                 if matched.len() > max_results {
@@ -4540,6 +4119,11 @@ impl MailStore for SqliteStore {
     }
 
     async fn delete_label(&self, id: &str) -> AppResult<()> {
+        self.delete_label_with_origin(id, MutationOrigin::Local)
+            .await
+    }
+
+    async fn delete_label_with_origin(&self, id: &str, origin: MutationOrigin) -> AppResult<()> {
         let id = id.to_string();
         self.run_blocking(move |conn, mb| {
             let tx = conn
@@ -4589,7 +4173,7 @@ impl MailStore for SqliteStore {
                     std::slice::from_ref(&id),
                     &ctx,
                     up_id.as_deref(),
-                    HISTORY_SOURCE_LOCAL,
+                    origin,
                 )?;
             }
 
@@ -4916,7 +4500,16 @@ impl MailStore for SqliteStore {
         .await
     }
 
-    async fn create_draft(&self, mut message: NewMessageInput) -> AppResult<StoredDraft> {
+    async fn create_draft(&self, message: NewMessageInput) -> AppResult<StoredDraft> {
+        self.create_draft_with_origin(message, MutationOrigin::Local)
+            .await
+    }
+
+    async fn create_draft_with_origin(
+        &self,
+        mut message: NewMessageInput,
+        origin: MutationOrigin,
+    ) -> AppResult<StoredDraft> {
         if !message.label_ids.iter().any(|l| l == LABEL_DRAFT) {
             message.label_ids.push(LABEL_DRAFT.to_string());
         }
@@ -4924,7 +4517,7 @@ impl MailStore for SqliteStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_err)?;
-            let stored_msg = insert_message_tx(&tx, mb, message)?;
+            let stored_msg = insert_message_tx_with_source(&tx, mb, message, origin)?;
             let draft_id = format!("r{}", new_hex_id());
             let now = Utc::now();
             tx.execute(
@@ -4945,7 +4538,17 @@ impl MailStore for SqliteStore {
     async fn update_draft(
         &self,
         draft_id: &str,
+        message: NewMessageInput,
+    ) -> AppResult<StoredDraft> {
+        self.update_draft_with_origin(draft_id, message, MutationOrigin::Local)
+            .await
+    }
+
+    async fn update_draft_with_origin(
+        &self,
+        draft_id: &str,
         mut message: NewMessageInput,
+        origin: MutationOrigin,
     ) -> AppResult<StoredDraft> {
         let draft_id = draft_id.to_string();
         if !message.label_ids.iter().any(|l| l == LABEL_DRAFT) {
@@ -4966,14 +4569,14 @@ impl MailStore for SqliteStore {
                 .ok_or_else(|| AppError::NotFound(format!("Draft not found: {draft_id}")))?;
 
             // Insert replacement message BEFORE deleting old message so ON DELETE CASCADE won't drop the draft row.
-            let new_msg = insert_message_tx(&tx, mb, message)?;
+            let new_msg = insert_message_tx_with_source(&tx, mb, message, origin)?;
             let now = Utc::now();
             tx.execute(
                 "UPDATE drafts SET message_id = ?1, updated_at_ms = ?2 WHERE mailbox_id = ?3 AND id = ?4",
                 params![&new_msg.id, now.timestamp_millis(), mb, &draft_id],
             )
             .map_err(sql_err)?;
-            delete_message_tx(&tx, mb, &old_msg_id)?;
+            delete_message_tx_with_source(&tx, mb, &old_msg_id, origin)?;
 
             tx.commit().map_err(sql_err)?;
             Ok(StoredDraft {
@@ -4986,6 +4589,15 @@ impl MailStore for SqliteStore {
     }
 
     async fn delete_draft(&self, draft_id: &str) -> AppResult<bool> {
+        self.delete_draft_with_origin(draft_id, MutationOrigin::Local)
+            .await
+    }
+
+    async fn delete_draft_with_origin(
+        &self,
+        draft_id: &str,
+        origin: MutationOrigin,
+    ) -> AppResult<bool> {
         let draft_id = draft_id.to_string();
         self.run_blocking(move |conn, mb| {
             let tx = conn
@@ -5007,7 +4619,7 @@ impl MailStore for SqliteStore {
                 params![mb, &draft_id],
             )
             .map_err(sql_err)?;
-            delete_message_tx(&tx, mb, &msg_id)?;
+            delete_message_tx_with_source(&tx, mb, &msg_id, origin)?;
             tx.commit().map_err(sql_err)?;
             Ok(true)
         })
@@ -6255,7 +5867,7 @@ impl MailStore for SqliteStore {
                         &existing_id,
                         &to_add,
                         &to_remove,
-                        HISTORY_SOURCE_SYNC,
+                        MutationOrigin::Sync,
                     )?
                 } else {
                     load_message_by_id(&tx, mb, &existing_id)?.ok_or_else(|| {
@@ -6323,7 +5935,7 @@ impl MailStore for SqliteStore {
                         &existing_id,
                         &to_add,
                         &[],
-                        HISTORY_SOURCE_SYNC,
+                        MutationOrigin::Sync,
                     )?
                 } else {
                     load_message_by_id(&tx, mb, &existing_id)?
@@ -6337,7 +5949,7 @@ impl MailStore for SqliteStore {
             }
 
             // 3. Insert new message
-            let inserted = insert_message_tx_with_source(&tx, mb, input, HISTORY_SOURCE_SYNC)?;
+            let inserted = insert_message_tx_with_source(&tx, mb, input, MutationOrigin::Sync)?;
             tx.commit().map_err(sql_err)?;
             Ok(UpsertOutcome {
                 kind: UpsertOutcomeKind::Inserted,
@@ -6378,7 +5990,7 @@ impl MailStore for SqliteStore {
                 &id,
                 &resolved_add,
                 &resolved_remove,
-                HISTORY_SOURCE_SYNC,
+                MutationOrigin::Sync,
             )?;
             tx.commit().map_err(sql_err)?;
             Ok(updated)
@@ -6494,7 +6106,7 @@ impl MailStore for SqliteStore {
                 .optional()
                 .map_err(sql_err)?;
             let deleted = match id {
-                Some(mid) => delete_message_tx_with_source(&tx, mb, &mid, HISTORY_SOURCE_SYNC)?,
+                Some(mid) => delete_message_tx_with_source(&tx, mb, &mid, MutationOrigin::Sync)?,
                 None => None,
             };
             tx.commit().map_err(sql_err)?;

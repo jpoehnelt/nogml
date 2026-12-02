@@ -24,17 +24,17 @@ use crate::{
         AuditLogQuery, ContactDirection, ContactInteraction, ContactPatch, ContactQuery,
         ContactRecord, DeliverabilityCounts, DeliverabilityEvent, DeliverabilityEventKind,
         DomainDeliverabilityState, DomainRecord, DomainStatus, DomainUpdate, DraftListPage,
-        HISTORY_SOURCE_LOCAL, HISTORY_SOURCE_SYNC, HistoryEventKind, HistoryListPage,
-        HistoryListQuery, IdempotencyRecord, ImapExpungedEntry, ImapFlagAction, ImapFlagSet,
-        ImapMailboxInfo, ImapMessageEntry, ImapStoreFlagsOutcome, InboxRule, InboxRulePatch,
-        MAX_SQL_LIMIT, MailStore, MessageListPage, MessageListQuery, NewAuditLogEntry,
-        NewDeliverabilityEvent, NewDomainInput, NewInboxRule, NewLabelInput, NewMessageInput,
-        NewPendingApprovalInput, NewScheduledSend, NewSuppressionInput, PendingApproval,
-        ScheduledSend, ScheduledSendStatus, SnoozedThread, StoredAttachment, StoredDraft,
-        StoredHistoryEntry, StoredLabel, StoredMessage, StoredThreadDetail, SuppressionEntry,
-        SuppressionQuery, SyncState, ThreadListPage, TriagePatch, TriageResult, UpdateLabelInput,
-        UpsertOutcome, UpsertOutcomeKind, UserSettings, WatchSubscription, apply_domain_update,
-        apply_inbox_rule_patch, clamp_sql_limit, compute_contact_is_vip, compute_xgm_label_delta,
+        HistoryEventKind, HistoryListPage, HistoryListQuery, IdempotencyRecord, ImapExpungedEntry,
+        ImapFlagAction, ImapFlagSet, ImapMailboxInfo, ImapMessageEntry, ImapStoreFlagsOutcome,
+        InboxRule, InboxRulePatch, MAX_SQL_LIMIT, MailStore, MessageListPage, MessageListQuery,
+        MutationOrigin, NewAuditLogEntry, NewDeliverabilityEvent, NewDomainInput, NewInboxRule,
+        NewLabelInput, NewMessageInput, NewPendingApprovalInput, NewScheduledSend,
+        NewSuppressionInput, PendingApproval, ScheduledSend, ScheduledSendStatus, SnoozedThread,
+        StoredAttachment, StoredDraft, StoredHistoryEntry, StoredLabel, StoredMessage,
+        StoredThreadDetail, SuppressionEntry, SuppressionQuery, SyncState, ThreadListPage,
+        TriagePatch, TriageResult, UpdateLabelInput, UpsertOutcome, UpsertOutcomeKind,
+        UserSettings, WatchSubscription, apply_domain_update, apply_inbox_rule_patch,
+        clamp_sql_limit, compute_contact_is_vip, compute_xgm_label_delta,
         format_history_page_token, normalize_and_validate_domain, normalize_contact_email,
         normalize_deliverability_domain, normalize_domain_lookup_key, normalize_inbox_rule_actions,
         normalize_optional_text, parse_history_page_token, parse_simple_email_address,
@@ -190,7 +190,7 @@ impl MemoryState {
         label_ids: Vec<String>,
         context_labels: Vec<String>,
         upstream_gmail_id: Option<String>,
-        source: &str,
+        source: MutationOrigin,
     ) {
         self.history_event_seq += 1;
         self.history_events.push(MemHistoryEvent {
@@ -202,7 +202,7 @@ impl MemoryState {
                 thread_id: thread_id.to_string(),
                 label_ids,
                 upstream_gmail_id,
-                source: source.to_string(),
+                source,
             },
             context_labels,
         });
@@ -315,13 +315,13 @@ impl MemoryState {
     }
 
     fn insert_message_inner(&mut self, input: NewMessageInput) -> AppResult<StoredMessage> {
-        self.insert_message_inner_with_source(input, HISTORY_SOURCE_LOCAL)
+        self.insert_message_inner_with_source(input, MutationOrigin::Local)
     }
 
     fn insert_message_inner_with_source(
         &mut self,
         input: NewMessageInput,
-        history_source: &str,
+        history_source: MutationOrigin,
     ) -> AppResult<StoredMessage> {
         let msg_id = input
             .id
@@ -437,7 +437,7 @@ impl MemoryState {
             message_id,
             resolved_add,
             resolved_remove,
-            HISTORY_SOURCE_LOCAL,
+            MutationOrigin::Local,
         )
     }
 
@@ -446,7 +446,7 @@ impl MemoryState {
         message_id: &str,
         resolved_add: &[String],
         resolved_remove: &[String],
-        history_source: &str,
+        history_source: MutationOrigin,
     ) -> AppResult<StoredMessage> {
         let (thread_id, current_labels, upstream_gmail_id, all_mail_uid) = {
             let msg = self
@@ -566,13 +566,13 @@ impl MemoryState {
     }
 
     fn delete_message_inner(&mut self, id: &str) -> Option<StoredMessage> {
-        self.delete_message_inner_with_source(id, HISTORY_SOURCE_LOCAL)
+        self.delete_message_inner_with_source(id, MutationOrigin::Local)
     }
 
     fn delete_message_inner_with_source(
         &mut self,
         id: &str,
-        history_source: &str,
+        history_source: MutationOrigin,
     ) -> Option<StoredMessage> {
         let msg = self.messages.remove(id)?;
         self.attachments.remove(id);
@@ -1906,6 +1906,11 @@ impl MailStore for MemoryStore {
     }
 
     async fn delete_label(&self, id: &str) -> AppResult<()> {
+        self.delete_label_with_origin(id, MutationOrigin::Local)
+            .await
+    }
+
+    async fn delete_label_with_origin(&self, id: &str, origin: MutationOrigin) -> AppResult<()> {
         let mut state = self.write_state()?;
         let existing = state
             .labels
@@ -1949,7 +1954,7 @@ impl MailStore for MemoryStore {
                 vec![id.to_string()],
                 ctx,
                 up_id,
-                HISTORY_SOURCE_LOCAL,
+                origin,
             );
         }
 
@@ -2141,12 +2146,21 @@ impl MailStore for MemoryStore {
         }))
     }
 
-    async fn create_draft(&self, mut message: NewMessageInput) -> AppResult<StoredDraft> {
+    async fn create_draft(&self, message: NewMessageInput) -> AppResult<StoredDraft> {
+        self.create_draft_with_origin(message, MutationOrigin::Local)
+            .await
+    }
+
+    async fn create_draft_with_origin(
+        &self,
+        mut message: NewMessageInput,
+        origin: MutationOrigin,
+    ) -> AppResult<StoredDraft> {
         if !message.label_ids.iter().any(|l| l == LABEL_DRAFT) {
             message.label_ids.push(LABEL_DRAFT.to_string());
         }
         let mut state = self.write_state()?;
-        let stored_msg = state.insert_message_inner(message)?;
+        let stored_msg = state.insert_message_inner_with_source(message, origin)?;
         let draft_id = format!("r{}", new_hex_id());
         let now = Utc::now();
         state.drafts.insert(
@@ -2167,7 +2181,17 @@ impl MailStore for MemoryStore {
     async fn update_draft(
         &self,
         draft_id: &str,
+        message: NewMessageInput,
+    ) -> AppResult<StoredDraft> {
+        self.update_draft_with_origin(draft_id, message, MutationOrigin::Local)
+            .await
+    }
+
+    async fn update_draft_with_origin(
+        &self,
+        draft_id: &str,
         mut message: NewMessageInput,
+        origin: MutationOrigin,
     ) -> AppResult<StoredDraft> {
         if !message.label_ids.iter().any(|l| l == LABEL_DRAFT) {
             message.label_ids.push(LABEL_DRAFT.to_string());
@@ -2179,13 +2203,13 @@ impl MailStore for MemoryStore {
             .map(|d| d.message_id.clone())
             .ok_or_else(|| AppError::NotFound(format!("Draft not found: {draft_id}")))?;
 
-        let new_msg = state.insert_message_inner(message)?;
+        let new_msg = state.insert_message_inner_with_source(message, origin)?;
         let now = Utc::now();
         if let Some(d) = state.drafts.get_mut(draft_id) {
             d.message_id = new_msg.id.clone();
             d.updated_at = now;
         }
-        state.delete_message_inner(&old_msg_id);
+        state.delete_message_inner_with_source(&old_msg_id, origin);
 
         Ok(StoredDraft {
             id: draft_id.to_string(),
@@ -2195,11 +2219,20 @@ impl MailStore for MemoryStore {
     }
 
     async fn delete_draft(&self, draft_id: &str) -> AppResult<bool> {
+        self.delete_draft_with_origin(draft_id, MutationOrigin::Local)
+            .await
+    }
+
+    async fn delete_draft_with_origin(
+        &self,
+        draft_id: &str,
+        origin: MutationOrigin,
+    ) -> AppResult<bool> {
         let mut state = self.write_state()?;
         let Some(d) = state.drafts.remove(draft_id) else {
             return Ok(false);
         };
-        state.delete_message_inner(&d.message_id);
+        state.delete_message_inner_with_source(&d.message_id, origin);
         Ok(true)
     }
 
@@ -3116,7 +3149,7 @@ impl MailStore for MemoryStore {
                         &existing_id,
                         &to_add,
                         &to_remove,
-                        HISTORY_SOURCE_SYNC,
+                        MutationOrigin::Sync,
                     )?
                 } else {
                     state.messages.get(&existing_id).cloned().ok_or_else(|| {
@@ -3168,7 +3201,7 @@ impl MailStore for MemoryStore {
                     &existing_id,
                     &to_add,
                     &[],
-                    HISTORY_SOURCE_SYNC,
+                    MutationOrigin::Sync,
                 )?
             } else {
                 state
@@ -3184,7 +3217,7 @@ impl MailStore for MemoryStore {
         }
 
         // 3. Insert new message
-        let inserted = state.insert_message_inner_with_source(input, HISTORY_SOURCE_SYNC)?;
+        let inserted = state.insert_message_inner_with_source(input, MutationOrigin::Sync)?;
         Ok(UpsertOutcome {
             kind: UpsertOutcomeKind::Inserted,
             message: inserted,
@@ -3215,7 +3248,7 @@ impl MailStore for MemoryStore {
             id,
             &resolved_add,
             &resolved_remove,
-            HISTORY_SOURCE_SYNC,
+            MutationOrigin::Sync,
         )
     }
 
@@ -3279,10 +3312,8 @@ impl MailStore for MemoryStore {
             .values()
             .find(|m| m.upstream_gmail_id.as_deref() == Some(upstream_gmail_id))
             .map(|m| m.id.clone());
-        Ok(
-            found_id
-                .and_then(|id| state.delete_message_inner_with_source(&id, HISTORY_SOURCE_SYNC)),
-        )
+        Ok(found_id
+            .and_then(|id| state.delete_message_inner_with_source(&id, MutationOrigin::Sync)))
     }
 
     async fn get_sync_state(&self, account_key: &str) -> AppResult<Option<SyncState>> {

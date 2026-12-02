@@ -9,6 +9,7 @@ pub mod deflate;
 pub mod mime_fmt;
 pub mod parser;
 pub mod session;
+pub mod snapshot;
 pub mod sort_thread;
 #[cfg(test)]
 pub(crate) mod tests;

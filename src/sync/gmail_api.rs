@@ -34,12 +34,12 @@ use crate::{
         is_system_label,
     },
     storage::{
-        HISTORY_SOURCE_SYNC, HistoryEventKind, MessageListQuery, NewLabelInput, StoredDraft,
+        HistoryEventKind, MessageListQuery, MutationOrigin, NewLabelInput, StoredDraft,
         StoredLabel, StoredMessage, SyncState,
     },
     sync::{
         LocalMutation, LocalMutationKind, PullReport, PushReport, SyncRunOptions, SyncSource,
-        ingest_synced_message, load_mutation_history_range,
+        SyncStore, ingest_synced_message, load_mutation_history_range,
     },
 };
 
@@ -382,8 +382,8 @@ fn plan_label_push_actions(
 }
 
 /// Reconcile `meta.drafts` entries whose local draft row no longer exists, distinguishing
-/// intentional local deletions (`HISTORY_SOURCE_LOCAL`) from sync-driven cascade deletions
-/// (`HISTORY_SOURCE_SYNC`) so upstream drafts edited in Gmail are never erroneously deleted.
+/// intentional local deletions (`MutationOrigin::Local`) from sync-driven cascade deletions
+/// (`MutationOrigin::Sync`) so upstream drafts edited in Gmail are never erroneously deleted.
 async fn reconcile_local_draft_deletions(
     state: &AppState,
     present_local_draft_ids: &HashSet<String>,
@@ -421,7 +421,7 @@ async fn reconcile_local_draft_deletions(
         if ev.kind != HistoryEventKind::MessageDeleted {
             continue;
         }
-        if ev.source == HISTORY_SOURCE_SYNC {
+        if ev.source == MutationOrigin::Sync {
             sync_deleted_msg_ids.insert(ev.message_id);
             if let Some(ugid) = ev.upstream_gmail_id {
                 sync_deleted_upstream_ids.insert(ugid);
@@ -562,6 +562,7 @@ impl SyncSource for GmailApiSyncSource {
             .bidirectional
             .unwrap_or(state.config.sync_bidirectional);
         let account_key = self.account_key(&state.config);
+        let sync_store = state.sync_store();
         let mut meta = load_sync_meta(state, &account_key).await?;
 
         let mut report = PullReport::default();
@@ -572,7 +573,7 @@ impl SyncSource for GmailApiSyncSource {
             base,
             &user_id,
             &auth,
-            state,
+            &sync_store,
             bidirectional,
             &mut meta,
             &mut report,
@@ -589,6 +590,7 @@ impl SyncSource for GmailApiSyncSource {
             &auth,
             &label_map,
             state,
+            &sync_store,
             bidirectional,
             &mut meta,
             &mut report,
@@ -607,6 +609,7 @@ impl SyncSource for GmailApiSyncSource {
                 &label_map,
                 &active_draft_msg_ids,
                 state,
+                &sync_store,
                 &mut report,
             )
             .await?
@@ -638,6 +641,7 @@ impl SyncSource for GmailApiSyncSource {
                 &label_map,
                 &active_draft_msg_ids,
                 state,
+                &sync_store,
                 &mut report,
             )
             .await?;
@@ -1208,7 +1212,7 @@ async fn sync_labels(
     base: &str,
     user_id: &str,
     auth: &GmailAuth,
-    state: &AppState,
+    sync_store: &SyncStore,
     bidirectional: bool,
     meta: &mut GmailSyncMeta,
     report: &mut PullReport,
@@ -1225,7 +1229,7 @@ async fn sync_labels(
         });
     }
     let resp: ListLabelsResponse = serde_json::from_slice(&body)?;
-    let local_labels = state.store.list_labels().await?;
+    let local_labels = sync_store.list_labels().await?;
 
     let mut local_by_upstream: HashMap<String, StoredLabel> = HashMap::new();
     let mut local_by_id: HashMap<String, StoredLabel> = HashMap::new();
@@ -1297,8 +1301,7 @@ async fn sync_labels(
             }
         }
 
-        let stored = state
-            .store
+        let stored = sync_store
             .upsert_upstream_label(NewLabelInput {
                 name: up_name,
                 message_list_visibility: lbl.message_list_visibility,
@@ -1337,7 +1340,7 @@ async fn sync_labels(
                     || existing.label_list_visibility != prev.label_list_visibility
                     || existing.color != prev.color;
                 if !bidirectional || !local_changed {
-                    match state.store.delete_label(&local_id).await {
+                    match sync_store.delete_label(&local_id).await {
                         Ok(()) | Err(AppError::NotFound(_)) => {}
                         Err(err) => return Err(err),
                     }
@@ -1457,6 +1460,7 @@ async fn sync_drafts_pull(
     auth: &GmailAuth,
     label_map: &HashMap<String, String>,
     state: &AppState,
+    sync_store: &SyncStore,
     bidirectional: bool,
     meta: &mut GmailSyncMeta,
     report: &mut PullReport,
@@ -1611,7 +1615,7 @@ async fn sync_drafts_pull(
                     // Upstream message ID did not advance, yet raw bytes differed from the last
                     // observed upstream hash: never clobber pending local edits.
                     let local_changed =
-                        if let Some(local_d) = state.store.get_draft(&local_id).await? {
+                        if let Some(local_d) = sync_store.get_draft(&local_id).await? {
                             let local_raw = state.load_raw_rfc2822(&local_d.message).await?;
                             sha256_hex(&local_raw) != rec.content_hash
                         } else {
@@ -1643,7 +1647,7 @@ async fn sync_drafts_pull(
                 false,
                 false,
             );
-            let updated = state.update_draft(&local_id, input).await?;
+            let updated = state.update_synced_draft(&local_id, input).await?;
             local_draft_msg_id_by_id.insert(local_id.clone(), updated.message.id.clone());
             meta.drafts.insert(
                 local_id,
@@ -1695,7 +1699,7 @@ async fn sync_drafts_pull(
             false,
             false,
         );
-        let created = state.store.create_draft(input).await?;
+        let created = sync_store.create_draft(input).await?;
         state.post_store_message(&created.message).await?;
         meta.drafts.insert(
             created.id,
@@ -1723,11 +1727,11 @@ async fn sync_drafts_pull(
         .collect();
 
     for (local_id, prev_hash) in stale_local_ids {
-        match state.store.get_draft(&local_id).await? {
+        match sync_store.get_draft(&local_id).await? {
             Some(local_draft) => {
                 let current_raw = state.load_raw_rfc2822(&local_draft.message).await?;
                 if sha256_hex(&current_raw) == prev_hash {
-                    if state.delete_draft(&local_id).await? {
+                    if state.delete_synced_draft(&local_id).await? {
                         report.messages_deleted += 1;
                     }
                     meta.drafts.remove(&local_id);
@@ -1742,7 +1746,7 @@ async fn sync_drafts_pull(
     // Drop any pending local deletion whose upstream draft is already gone.
     meta.pending_deleted_drafts
         .retain(|_, up_draft_id| seen_upstream_draft_ids.contains(up_draft_id));
-    meta.last_draft_history_id = Some(state.store.current_history_id().await?);
+    meta.last_draft_history_id = Some(sync_store.current_history_id().await?);
 
     for rec in meta.drafts.values() {
         if !rec.upstream_message_id.is_empty() {
@@ -1768,6 +1772,7 @@ async fn run_incremental(
     label_map: &HashMap<String, String>,
     active_draft_msg_ids: &HashSet<String>,
     state: &AppState,
+    sync_store: &SyncStore,
     report: &mut PullReport,
 ) -> AppResult<IncrementalOutcome> {
     let mut page_token: Option<String> = None;
@@ -1843,11 +1848,10 @@ async fn run_incremental(
                     continue;
                 }
                 let mapped = map_labels(&lbl_add.label_ids, label_map);
-                if let Some(local) = state.store.find_message_by_upstream_id(&uid).await? {
+                if let Some(local) = sync_store.find_message_by_upstream_id(&uid).await? {
                     if !mapped.is_empty() {
-                        let updated = state
-                            .store
-                            .modify_synced_message_labels(&local.id, &mapped, &[])
+                        let updated = sync_store
+                            .modify_message_labels(&local.id, &mapped, &[])
                             .await?;
                         report.messages_updated += 1;
                         state.events.publish(
@@ -1870,11 +1874,10 @@ async fn run_incremental(
                     continue;
                 }
                 let mapped = map_labels(&lbl_rem.label_ids, label_map);
-                if let Some(local) = state.store.find_message_by_upstream_id(&uid).await? {
+                if let Some(local) = sync_store.find_message_by_upstream_id(&uid).await? {
                     if !mapped.is_empty() {
-                        let updated = state
-                            .store
-                            .modify_synced_message_labels(&local.id, &[], &mapped)
+                        let updated = sync_store
+                            .modify_message_labels(&local.id, &[], &mapped)
                             .await?;
                         report.messages_updated += 1;
                         state.events.publish(
@@ -1920,6 +1923,7 @@ async fn run_full_backfill(
     label_map: &HashMap<String, String>,
     active_draft_msg_ids: &HashSet<String>,
     state: &AppState,
+    sync_store: &SyncStore,
     report: &mut PullReport,
 ) -> AppResult<String> {
     // Capture baseline historyId BEFORE listing messages so concurrent changes aren't missed.
@@ -1996,12 +2000,7 @@ async fn run_full_backfill(
         if active_draft_msg_ids.contains(&id) {
             continue;
         }
-        if state
-            .store
-            .find_message_by_upstream_id(&id)
-            .await?
-            .is_some()
-        {
+        if sync_store.find_message_by_upstream_id(&id).await?.is_some() {
             report.messages_deduplicated += 1;
         } else {
             missing_ids.push(id);
