@@ -634,7 +634,7 @@ pub fn rewrite_query_labels(
     query
 }
 
-/// Returns `true` if any term in `query` inspects raw RFC 2822 MIME bytes (e.g. `filename:`).
+/// Returns `true` if any term in `query` inspects attachment filenames (e.g. `filename:`).
 pub fn query_uses_filename(query: &SearchQuery) -> bool {
     fn term_uses_filename(term: &SearchTerm) -> bool {
         match term {
@@ -647,9 +647,136 @@ pub fn query_uses_filename(query: &SearchQuery) -> bool {
     query.terms.iter().any(term_uses_filename)
 }
 
+/// Top-level conjunctive predicates extracted from a parsed [`SearchQuery`] that can
+/// safely be pushed down into SQL `WHERE` / `JOIN` clauses before exact Rust
+/// post-filtering via [`matches_message_with_attachments`].
+///
+/// Negated (`-`) and disjunctive (`OR` / `{...}`) branches are left for Rust
+/// post-filtering (except top-level `-filename:`, which maps cleanly to `NOT EXISTS`
+/// on `attachments`) so SQL never drops a matching message.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SqlPushdownPredicates {
+    /// Top-level positive free-text terms safe to push to FTS5 / `tsvector`.
+    pub text_terms: Vec<String>,
+    /// Positive `from:` substrings.
+    pub from: Vec<String>,
+    /// Positive `to:` substrings safe for JSON array column `LIKE` matching.
+    pub to: Vec<String>,
+    /// Positive `cc:` substrings safe for JSON array column `LIKE` matching.
+    pub cc: Vec<String>,
+    /// Positive `bcc:` substrings safe for JSON array column `LIKE` matching.
+    pub bcc: Vec<String>,
+    /// Positive `subject:` substrings.
+    pub subject: Vec<String>,
+    /// Positive `filename:` substrings (matched via `EXISTS` on `attachments`).
+    pub filenames: Vec<String>,
+    /// Top-level negated `-filename:` substrings (matched via `NOT EXISTS` on `attachments`).
+    pub excluded_filenames: Vec<String>,
+    /// Top-level `has:attachment`.
+    pub has_attachment: bool,
+    /// Tightest lower bound (`internal_date_ms >= after_ms`) from `after:` / `newer_than:`.
+    pub after_ms: Option<i64>,
+    /// Tightest upper bound (`internal_date_ms < before_ms`) from `before:` / `older_than:`.
+    pub before_ms: Option<i64>,
+    /// Tightest lower bound (`size_estimate > larger_than_bytes`) from `larger:` / `size:`.
+    pub larger_than_bytes: Option<i64>,
+    /// Tightest upper bound (`size_estimate < smaller_than_bytes`) from `smaller:`.
+    pub smaller_than_bytes: Option<i64>,
+    /// Top-level `is:unread`.
+    pub is_unread: bool,
+    /// Top-level `is:read`.
+    pub is_read: bool,
+    /// Top-level `is:starred`.
+    pub is_starred: bool,
+    /// Top-level `is:important`.
+    pub is_important: bool,
+    /// Top-level `is:draft`.
+    pub is_draft: bool,
+}
+
+fn json_like_safe(needle: &str) -> bool {
+    !needle.is_empty() && !needle.contains('"') && !needle.contains('\\')
+}
+
+fn collect_pushdown_term(term: &SearchTerm, out: &mut SqlPushdownPredicates) {
+    match term {
+        SearchTerm::And(children) => {
+            for child in children {
+                collect_pushdown_term(child, out);
+            }
+        }
+        SearchTerm::Text(t) => {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                out.text_terms.push(trimmed.to_string());
+            }
+        }
+        SearchTerm::From(s) if !s.is_empty() => out.from.push(s.clone()),
+        SearchTerm::To(s) if json_like_safe(s) => out.to.push(s.clone()),
+        SearchTerm::Cc(s) if json_like_safe(s) => out.cc.push(s.clone()),
+        SearchTerm::Bcc(s) if json_like_safe(s) => out.bcc.push(s.clone()),
+        SearchTerm::Subject(s) if !s.is_empty() => out.subject.push(s.clone()),
+        SearchTerm::HasAttachment => out.has_attachment = true,
+        SearchTerm::Filename(pat) => out.filenames.push(pat.clone()),
+        SearchTerm::Not(inner) => {
+            if let SearchTerm::Filename(pat) = inner.as_ref() {
+                out.excluded_filenames.push(pat.clone());
+            }
+        }
+        SearchTerm::AfterEpochMs(ms) => {
+            out.after_ms = Some(out.after_ms.map_or(*ms, |prev| prev.max(*ms)));
+        }
+        SearchTerm::BeforeEpochMs(ms) => {
+            out.before_ms = Some(out.before_ms.map_or(*ms, |prev| prev.min(*ms)));
+        }
+        SearchTerm::LargerThanBytes(bytes) => {
+            if let Ok(b) = i64::try_from(*bytes) {
+                out.larger_than_bytes = Some(out.larger_than_bytes.map_or(b, |prev| prev.max(b)));
+            }
+        }
+        SearchTerm::SmallerThanBytes(bytes) => {
+            if let Ok(b) = i64::try_from(*bytes) {
+                out.smaller_than_bytes = Some(out.smaller_than_bytes.map_or(b, |prev| prev.min(b)));
+            }
+        }
+        SearchTerm::IsUnread => out.is_unread = true,
+        SearchTerm::IsRead => out.is_read = true,
+        SearchTerm::IsStarred => out.is_starred = true,
+        SearchTerm::IsImportant => out.is_important = true,
+        SearchTerm::IsDraft => out.is_draft = true,
+        _ => {}
+    }
+}
+
+/// Extract safe SQL-pushdown predicates from a parsed [`SearchQuery`].
+pub fn extract_sql_pushdown(query: &SearchQuery) -> SqlPushdownPredicates {
+    let mut out = SqlPushdownPredicates::default();
+    for term in &query.terms {
+        collect_pushdown_term(term, &mut out);
+    }
+    out
+}
+
 /// Evaluate a parsed [`SearchQuery`] against a [`StoredMessage`].
 pub fn matches_message(query: &SearchQuery, msg: &StoredMessage) -> bool {
-    query.terms.iter().all(|term| eval_term(term, msg))
+    matches_message_with_attachments(query, msg, None)
+}
+
+/// Evaluate a parsed [`SearchQuery`] against a [`StoredMessage`] using pre-loaded
+/// attachment filenames (avoiding `raw_rfc2822` BLOB reads on SQL backends).
+///
+/// When `attachment_filenames` is `Some(names)`, `filename:` predicates match against
+/// `names`, falling back to parsing `msg.raw_rfc2822` only if `msg.raw_rfc2822` is
+/// non-empty and none of `names` matched.
+pub fn matches_message_with_attachments(
+    query: &SearchQuery,
+    msg: &StoredMessage,
+    attachment_filenames: Option<&[String]>,
+) -> bool {
+    query
+        .terms
+        .iter()
+        .all(|term| eval_term(term, msg, attachment_filenames))
 }
 
 fn contains_ci(haystack: &str, needle: &str) -> bool {
@@ -688,7 +815,19 @@ fn matches_label_name(msg: &StoredMessage, wanted: &str) -> bool {
     })
 }
 
-fn matches_filename(msg: &StoredMessage, pattern: &str) -> bool {
+fn matches_filename(
+    msg: &StoredMessage,
+    pattern: &str,
+    attachment_filenames: Option<&[String]>,
+) -> bool {
+    if let Some(names) = attachment_filenames {
+        if names.iter().any(|name| contains_ci(name, pattern)) {
+            return true;
+        }
+        if msg.raw_rfc2822.is_empty() {
+            return false;
+        }
+    }
     if msg.raw_rfc2822.is_empty() {
         return false;
     }
@@ -706,7 +845,11 @@ fn matches_filename(msg: &StoredMessage, pattern: &str) -> bool {
     false
 }
 
-fn eval_term(term: &SearchTerm, msg: &StoredMessage) -> bool {
+fn eval_term(
+    term: &SearchTerm,
+    msg: &StoredMessage,
+    attachment_filenames: Option<&[String]>,
+) -> bool {
     match term {
         SearchTerm::Text(needle) => {
             contains_ci(&msg.subject, needle)
@@ -724,7 +867,7 @@ fn eval_term(term: &SearchTerm, msg: &StoredMessage) -> bool {
         SearchTerm::Subject(needle) => contains_ci(&msg.subject, needle),
         SearchTerm::Label(label) => matches_label_name(msg, label),
         SearchTerm::HasAttachment => msg.has_attachments,
-        SearchTerm::Filename(pattern) => matches_filename(msg, pattern),
+        SearchTerm::Filename(pattern) => matches_filename(msg, pattern, attachment_filenames),
         SearchTerm::IsUnread => has_label_exact(msg, LABEL_UNREAD),
         SearchTerm::IsRead => !has_label_exact(msg, LABEL_UNREAD),
         SearchTerm::IsStarred => has_label_exact(msg, LABEL_STARRED),
@@ -761,9 +904,13 @@ fn eval_term(term: &SearchTerm, msg: &StoredMessage) -> bool {
                 _ => actual.eq_ignore_ascii_case(wanted.trim()),
             }
         }
-        SearchTerm::Not(inner) => !eval_term(inner, msg),
-        SearchTerm::And(terms) => terms.iter().all(|t| eval_term(t, msg)),
-        SearchTerm::Or(terms) => terms.iter().any(|t| eval_term(t, msg)),
+        SearchTerm::Not(inner) => !eval_term(inner, msg, attachment_filenames),
+        SearchTerm::And(terms) => terms
+            .iter()
+            .all(|t| eval_term(t, msg, attachment_filenames)),
+        SearchTerm::Or(terms) => terms
+            .iter()
+            .any(|t| eval_term(t, msg, attachment_filenames)),
     }
 }
 
@@ -1066,5 +1213,55 @@ mod tests {
             let fallback = parse_query(&pathological);
             let _ = matches_message(&fallback, &msg);
         }
+    }
+
+    #[test]
+    fn extract_sql_pushdown_only_lifts_safe_conjunctive_terms() {
+        let q = parse_query(
+            "quarterly from:alice@example.com to:bob has:attachment filename:pdf -filename:tmp \
+             after:2026-06-01 before:2026-07-01 is:unread (subject:budget -from:eve) \
+             (from:carol OR from:dave) -secret",
+        );
+        let p = extract_sql_pushdown(&q);
+        assert_eq!(p.text_terms, vec!["quarterly"]);
+        assert_eq!(p.from, vec!["alice@example.com"]);
+        assert_eq!(p.to, vec!["bob"]);
+        assert_eq!(p.subject, vec!["budget"]);
+        assert_eq!(p.filenames, vec!["pdf"]);
+        assert_eq!(p.excluded_filenames, vec!["tmp"]);
+        assert!(p.has_attachment);
+        assert!(p.is_unread);
+        assert!(!p.is_read);
+        assert!(p.after_ms.is_some());
+        assert!(p.before_ms.is_some());
+        assert!(p.after_ms.unwrap() < p.before_ms.unwrap());
+    }
+
+    #[test]
+    fn matches_message_with_attachments_works_without_raw_rfc2822() {
+        let mut msg = sample_message();
+        msg.raw_rfc2822.clear();
+        let names = vec!["Q4_Budget_Report.pdf".to_string()];
+
+        assert!(matches_message_with_attachments(
+            &parse_query("filename:pdf"),
+            &msg,
+            Some(&names),
+        ));
+        assert!(matches_message_with_attachments(
+            &parse_query("filename:q4_budget_report.pdf"),
+            &msg,
+            Some(&names),
+        ));
+        assert!(!matches_message_with_attachments(
+            &parse_query("filename:xlsx"),
+            &msg,
+            Some(&names),
+        ));
+        assert!(matches_message_with_attachments(
+            &parse_query("-filename:xlsx filename:pdf"),
+            &msg,
+            Some(&names),
+        ));
     }
 }

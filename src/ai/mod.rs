@@ -2878,33 +2878,46 @@ pub async fn enrich_thread_summaries_with_contacts(
     state: &AppState,
     threads: &mut [ThreadSummary],
 ) -> AppResult<()> {
+    if threads.is_empty() {
+        return Ok(());
+    }
     let self_email = state.store.mailbox_id().trim().to_ascii_lowercase();
     let guard = state.config.untrusted_content_guard;
-    let mut cache: HashMap<String, Option<ContactSummary>> = HashMap::new();
 
-    for thread in threads.iter_mut() {
+    let mut thread_keys: Vec<Option<String>> = Vec::with_capacity(threads.len());
+    let mut unique_emails: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for thread in threads.iter() {
         let candidate = thread
             .participants
             .iter()
             .find(|p| !p.email.eq_ignore_ascii_case(&self_email))
             .or_else(|| thread.participants.first());
-        let Some(addr) = candidate else {
-            continue;
-        };
-        let key = addr.email.trim().to_ascii_lowercase();
-        if key.is_empty() {
-            continue;
+        let key = candidate
+            .map(|addr| addr.email.trim().to_ascii_lowercase())
+            .filter(|k| !k.is_empty());
+        if let Some(ref k) = key
+            && seen.insert(k.clone())
+        {
+            unique_emails.push(k.clone());
         }
-        if let Some(cached) = cache.get(&key) {
-            thread.sender_contact = cached.clone();
-        } else {
-            let summary = state
-                .store
-                .get_contact(&key)
-                .await?
-                .map(|c| sanitize_contact_record(c, guard).to_summary());
-            cache.insert(key, summary.clone());
-            thread.sender_contact = summary;
+        thread_keys.push(key);
+    }
+
+    if unique_emails.is_empty() {
+        return Ok(());
+    }
+
+    let contacts = state.store.get_contacts_by_emails(&unique_emails).await?;
+    let summaries: HashMap<String, ContactSummary> = contacts
+        .into_iter()
+        .map(|(email, rec)| (email, sanitize_contact_record(rec, guard).to_summary()))
+        .collect();
+
+    for (thread, key) in threads.iter_mut().zip(thread_keys) {
+        if let Some(k) = key {
+            thread.sender_contact = summaries.get(&k).cloned();
         }
     }
     Ok(())
@@ -2926,8 +2939,28 @@ pub async fn build_thread_detail(
     let mut unread = false;
     let mut last_ms = i64::MIN;
     let mut subject = String::new();
-    let mut contact_cache: HashMap<String, Option<ContactSummary>> = HashMap::new();
     let guard = state.config.untrusted_content_guard;
+
+    let mut sender_emails: Vec<String> = Vec::new();
+    let mut seen_senders: HashSet<String> = HashSet::new();
+    for msg in &detail.messages {
+        let parsed = crate::storage::parse_simple_email_address(&msg.from_addr);
+        let key = parsed.email.trim().to_ascii_lowercase();
+        if !key.is_empty() && seen_senders.insert(key.clone()) {
+            sender_emails.push(key);
+        }
+    }
+    let contact_summaries: HashMap<String, ContactSummary> = if sender_emails.is_empty() {
+        HashMap::new()
+    } else {
+        state
+            .store
+            .get_contacts_by_emails(&sender_emails)
+            .await?
+            .into_iter()
+            .map(|(email, rec)| (email, sanitize_contact_record(rec, guard).to_summary()))
+            .collect()
+    };
 
     let mut compact_messages = Vec::with_capacity(detail.messages.len());
 
@@ -2962,17 +2995,7 @@ pub async fn build_thread_detail(
 
         let sender_key = compact.from.email.trim().to_ascii_lowercase();
         if !sender_key.is_empty() {
-            if let Some(cached) = contact_cache.get(&sender_key) {
-                compact.sender_contact = cached.clone();
-            } else {
-                let summary = state
-                    .store
-                    .get_contact(&sender_key)
-                    .await?
-                    .map(|c| sanitize_contact_record(c, guard).to_summary());
-                contact_cache.insert(sender_key, summary.clone());
-                compact.sender_contact = summary;
-            }
+            compact.sender_contact = contact_summaries.get(&sender_key).cloned();
         }
 
         for addr in std::iter::once(&compact.from)

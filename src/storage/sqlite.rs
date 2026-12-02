@@ -3,7 +3,7 @@
 //! Owned by the `storage` worker.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -1422,21 +1422,22 @@ const MESSAGE_SUMMARY_COLUMNS: &str = "\
     m.upstream_thread_id, m.source, m.all_mail_uid, m.is_answered, m.is_deleted, \
     m.unsubscribe_json";
 
+/// Ultra-lightweight metadata projection for thread-level briefing/triage inspection that
+/// omits `raw_rfc2822`, `html_body`, and `text_body` payloads.
+const MESSAGE_METADATA_COLUMNS: &str = "\
+    m.id, m.thread_id, m.snippet, m.history_id, m.internal_date_ms, m.size_estimate, \
+    m.subject, m.from_addr, m.to_addrs_json, m.cc_addrs_json, m.bcc_addrs_json, \
+    m.has_attachments, m.rfc822_message_id, m.in_reply_to, \
+    m.references_header, m.resend_id, m.delivery_status, m.upstream_gmail_id, \
+    m.upstream_thread_id, m.source, m.all_mail_uid, m.is_answered, m.is_deleted, \
+    m.unsubscribe_json";
+
 /// Column projection for `search_messages_ai` (omits `raw_rfc2822` BLOB while retaining
 /// `html_body` for `GET /v1/messages?include_html=true` and `unsubscribe_json`).
 const MESSAGE_SEARCH_COLUMNS: &str = "\
     m.id, m.thread_id, m.snippet, m.history_id, m.internal_date_ms, m.size_estimate, \
     m.subject, m.from_addr, m.to_addrs_json, m.cc_addrs_json, m.bcc_addrs_json, \
     m.text_body, m.html_body, m.has_attachments, m.rfc822_message_id, m.in_reply_to, \
-    m.references_header, m.resend_id, m.delivery_status, m.upstream_gmail_id, \
-    m.upstream_thread_id, m.source, m.all_mail_uid, m.is_answered, m.is_deleted, \
-    m.unsubscribe_json";
-
-/// Column projection for `filename:` search fallback (includes `raw_rfc2822`, omits `html_body`).
-const MESSAGE_FILENAME_SEARCH_COLUMNS: &str = "\
-    m.id, m.thread_id, m.raw_rfc2822, m.snippet, m.history_id, m.internal_date_ms, m.size_estimate, \
-    m.subject, m.from_addr, m.to_addrs_json, m.cc_addrs_json, m.bcc_addrs_json, \
-    m.text_body, m.has_attachments, m.rfc822_message_id, m.in_reply_to, \
     m.references_header, m.resend_id, m.delivery_status, m.upstream_gmail_id, \
     m.upstream_thread_id, m.source, m.all_mail_uid, m.is_answered, m.is_deleted, \
     m.unsubscribe_json";
@@ -1449,6 +1450,7 @@ fn message_from_row_opts(
     row: &rusqlite::Row<'_>,
     include_raw: bool,
     include_html: bool,
+    include_text: bool,
 ) -> rusqlite::Result<StoredMessage> {
     let to_json: String = row.get("to_addrs_json")?;
     let cc_json: String = row.get("cc_addrs_json")?;
@@ -1476,7 +1478,11 @@ fn message_from_row_opts(
         to_addrs,
         cc_addrs,
         bcc_addrs,
-        text_body: row.get("text_body")?,
+        text_body: if include_text {
+            row.get("text_body")?
+        } else {
+            String::new()
+        },
         html_body: if include_html {
             row.get("html_body")?
         } else {
@@ -1499,19 +1505,56 @@ fn message_from_row_opts(
 }
 
 fn message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
-    message_from_row_opts(row, true, true)
+    message_from_row_opts(row, true, true, true)
 }
 
 fn message_summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
-    message_from_row_opts(row, false, false)
+    message_from_row_opts(row, false, false, true)
+}
+
+fn message_metadata_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
+    message_from_row_opts(row, false, false, false)
 }
 
 fn message_search_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
-    message_from_row_opts(row, false, true)
+    message_from_row_opts(row, false, true, true)
 }
 
-fn message_filename_search_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
-    message_from_row_opts(row, true, false)
+/// Batch-load attachment filenames (no `data` BLOBs) for `message_ids`.
+fn load_attachment_filenames_for_messages(
+    conn: &Connection,
+    mailbox_id: &str,
+    message_ids: &[String],
+) -> AppResult<HashMap<String, Vec<String>>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    if message_ids.is_empty() {
+        return Ok(map);
+    }
+    for chunk in message_ids.chunks(500) {
+        let mut bind: Vec<SqlValue> = Vec::with_capacity(chunk.len() + 1);
+        bind.push(SqlValue::Text(mailbox_id.to_string()));
+        let mut placeholders = Vec::with_capacity(chunk.len());
+        for mid in chunk {
+            bind.push(SqlValue::Text(mid.clone()));
+            placeholders.push(format!("?{}", bind.len()));
+        }
+        let sql = format!(
+            "SELECT message_id, filename FROM attachments \
+             WHERE mailbox_id = ?1 AND filename IS NOT NULL AND message_id IN ({})",
+            placeholders.join(", ")
+        );
+        let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(sql_err)?;
+        for r in rows {
+            let (mid, fname) = r.map_err(sql_err)?;
+            map.entry(mid).or_default().push(fname);
+        }
+    }
+    Ok(map)
 }
 
 fn load_message_by_id(
@@ -2362,31 +2405,38 @@ fn load_thread_annotations_for_ids(
     mb: &str,
     thread_ids: &[String],
 ) -> AppResult<HashMap<String, ThreadAnnotation>> {
-    if thread_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let mut bind: Vec<SqlValue> = Vec::with_capacity(thread_ids.len() + 1);
-    bind.push(SqlValue::Text(mb.to_string()));
-    let mut placeholders = Vec::with_capacity(thread_ids.len());
-    for tid in thread_ids {
-        bind.push(SqlValue::Text(tid.clone()));
-        placeholders.push(format!("?{}", bind.len()));
-    }
-    let sql = format!(
-        "SELECT thread_id, summary, needs_reply, waiting_on, priority, due_at_ms,
-                extracted_json, updated_by, updated_at_ms
-         FROM thread_annotations
-         WHERE mailbox_id = ?1 AND thread_id IN ({})",
-        placeholders.join(", ")
-    );
-    let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(bind), thread_annotation_from_row)
-        .map_err(sql_err)?;
     let mut map = HashMap::new();
-    for r in rows {
-        let ann = r.map_err(sql_err)?;
-        map.insert(ann.thread_id.clone(), ann);
+    if thread_ids.is_empty() {
+        return Ok(map);
+    }
+    let mut seen = HashSet::new();
+    let unique: Vec<&String> = thread_ids
+        .iter()
+        .filter(|tid| !tid.is_empty() && seen.insert(tid.as_str()))
+        .collect();
+    for chunk in unique.chunks(500) {
+        let mut bind: Vec<SqlValue> = Vec::with_capacity(chunk.len() + 1);
+        bind.push(SqlValue::Text(mb.to_string()));
+        let mut placeholders = Vec::with_capacity(chunk.len());
+        for tid in chunk {
+            bind.push(SqlValue::Text((*tid).clone()));
+            placeholders.push(format!("?{}", bind.len()));
+        }
+        let sql = format!(
+            "SELECT thread_id, summary, needs_reply, waiting_on, priority, due_at_ms,
+                    extracted_json, updated_by, updated_at_ms
+             FROM thread_annotations
+             WHERE mailbox_id = ?1 AND thread_id IN ({})",
+            placeholders.join(", ")
+        );
+        let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind), thread_annotation_from_row)
+            .map_err(sql_err)?;
+        for r in rows {
+            let ann = r.map_err(sql_err)?;
+            map.insert(ann.thread_id.clone(), ann);
+        }
     }
     Ok(map)
 }
@@ -2788,57 +2838,329 @@ fn has_spam_or_trash_label(labels: &[String]) -> bool {
         .any(|l| l.eq_ignore_ascii_case(LABEL_TRASH) || l.eq_ignore_ascii_case(LABEL_SPAM))
 }
 
-fn load_messages_for_threads_summary(
+fn load_messages_for_threads_cols(
     conn: &Connection,
     mailbox_id: &str,
     thread_ids: &[String],
     include_spam_trash: bool,
+    cols: &str,
+    row_mapper: fn(&rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage>,
 ) -> AppResult<HashMap<String, Vec<StoredMessage>>> {
     let mut by_thread: HashMap<String, Vec<StoredMessage>> = HashMap::new();
     if thread_ids.is_empty() {
         return Ok(by_thread);
     }
 
-    let mut bind_values: Vec<SqlValue> = vec![SqlValue::Text(mailbox_id.to_string())];
-    let mut placeholders = Vec::with_capacity(thread_ids.len());
-    for tid in thread_ids {
-        bind_values.push(SqlValue::Text(tid.clone()));
-        placeholders.push(format!("?{}", bind_values.len()));
+    let mut seen = HashSet::new();
+    let unique: Vec<&String> = thread_ids
+        .iter()
+        .filter(|tid| !tid.is_empty() && seen.insert(tid.as_str()))
+        .collect();
+    if unique.is_empty() {
+        return Ok(by_thread);
     }
 
-    let mut sql = format!(
-        "SELECT {MESSAGE_SUMMARY_COLUMNS} FROM messages m WHERE m.mailbox_id = ?1 AND m.thread_id IN ({})",
-        placeholders.join(", ")
-    );
-    if !include_spam_trash {
-        bind_values.push(SqlValue::Text(LABEL_TRASH.to_string()));
-        let p1 = bind_values.len();
-        bind_values.push(SqlValue::Text(LABEL_SPAM.to_string()));
-        let p2 = bind_values.len();
-        sql.push_str(&format!(
-            " AND NOT EXISTS (SELECT 1 FROM message_labels ml_ex WHERE ml_ex.mailbox_id = m.mailbox_id AND ml_ex.message_id = m.id AND ml_ex.label_id IN (?{p1}, ?{p2}))"
-        ));
-    }
-    sql.push_str(" ORDER BY m.internal_date_ms ASC, m.id ASC");
-
-    let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
-    let rows = stmt
-        .query_map(
-            rusqlite::params_from_iter(bind_values.iter()),
-            message_summary_from_row,
-        )
-        .map_err(sql_err)?;
     let mut messages = Vec::new();
-    for r in rows {
-        messages.push(r.map_err(sql_err)?);
+    for chunk in unique.chunks(500) {
+        let mut bind_values: Vec<SqlValue> = vec![SqlValue::Text(mailbox_id.to_string())];
+        let mut placeholders = Vec::with_capacity(chunk.len());
+        for tid in chunk {
+            bind_values.push(SqlValue::Text((*tid).clone()));
+            placeholders.push(format!("?{}", bind_values.len()));
+        }
+
+        let mut sql = format!(
+            "SELECT {cols} FROM messages m WHERE m.mailbox_id = ?1 AND m.thread_id IN ({})",
+            placeholders.join(", ")
+        );
+        if !include_spam_trash {
+            bind_values.push(SqlValue::Text(LABEL_TRASH.to_string()));
+            let p1 = bind_values.len();
+            bind_values.push(SqlValue::Text(LABEL_SPAM.to_string()));
+            let p2 = bind_values.len();
+            sql.push_str(&format!(
+                " AND NOT EXISTS (SELECT 1 FROM message_labels ml_ex WHERE ml_ex.mailbox_id = m.mailbox_id AND ml_ex.message_id = m.id AND ml_ex.label_id IN (?{p1}, ?{p2}))"
+            ));
+        }
+        sql.push_str(" ORDER BY m.internal_date_ms ASC, m.id ASC");
+
+        let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind_values.iter()), row_mapper)
+            .map_err(sql_err)?;
+        for r in rows {
+            messages.push(r.map_err(sql_err)?);
+        }
     }
+
     let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
     let mut label_map = load_labels_for_messages(conn, mailbox_id, &ids)?;
     for mut m in messages {
         m.label_ids = label_map.remove(&m.id).unwrap_or_default();
         by_thread.entry(m.thread_id.clone()).or_default().push(m);
     }
+    for msgs in by_thread.values_mut() {
+        msgs.sort_by(|a, b| {
+            a.internal_date_ms
+                .cmp(&b.internal_date_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
     Ok(by_thread)
+}
+
+fn load_messages_for_threads_summary(
+    conn: &Connection,
+    mailbox_id: &str,
+    thread_ids: &[String],
+    include_spam_trash: bool,
+) -> AppResult<HashMap<String, Vec<StoredMessage>>> {
+    load_messages_for_threads_cols(
+        conn,
+        mailbox_id,
+        thread_ids,
+        include_spam_trash,
+        MESSAGE_SUMMARY_COLUMNS,
+        message_summary_from_row,
+    )
+}
+
+fn load_messages_for_threads_metadata(
+    conn: &Connection,
+    mailbox_id: &str,
+    thread_ids: &[String],
+) -> AppResult<HashMap<String, Vec<StoredMessage>>> {
+    load_messages_for_threads_cols(
+        conn,
+        mailbox_id,
+        thread_ids,
+        true,
+        MESSAGE_METADATA_COLUMNS,
+        message_metadata_from_row,
+    )
+}
+
+fn load_contacts_by_emails_conn(
+    conn: &Connection,
+    mailbox_id: &str,
+    emails: &[String],
+) -> AppResult<HashMap<String, ContactRecord>> {
+    let mut out = HashMap::new();
+    if emails.is_empty() {
+        return Ok(out);
+    }
+    let mut seen = HashSet::new();
+    let unique: Vec<String> = emails
+        .iter()
+        .map(|raw| normalize_contact_email(raw))
+        .filter(|norm| !norm.is_empty() && seen.insert(norm.clone()))
+        .collect();
+    for chunk in unique.chunks(500) {
+        let mut bind: Vec<SqlValue> = Vec::with_capacity(chunk.len() + 1);
+        bind.push(SqlValue::Text(mailbox_id.to_string()));
+        let mut placeholders = Vec::with_capacity(chunk.len());
+        for email in chunk {
+            bind.push(SqlValue::Text(email.clone()));
+            placeholders.push(format!("?{}", bind.len()));
+        }
+        let sql = format!(
+            "SELECT email, display_name, domain, sent_count, received_count,
+                    replied_by_me_count, first_seen_at_ms, last_seen_at_ms,
+                    last_replied_at_ms, is_vip, vip_override, notes
+             FROM contacts
+             WHERE mailbox_id = ?1 AND email IN ({})",
+            placeholders.join(", ")
+        );
+        let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind.iter()), contact_from_row)
+            .map_err(sql_err)?;
+        for r in rows {
+            let rec = r.map_err(sql_err)?;
+            out.insert(rec.email.clone(), rec);
+        }
+    }
+    Ok(out)
+}
+
+/// Build an FTS5 prefix-safe MATCH query for Gmail free-text pushdown terms.
+/// Each alphanumeric token gets a trailing `*` prefix wildcard so prefix queries
+/// remain a sound superset of Rust `contains_ci` post-filtering.
+fn build_fts5_pushdown_query(terms: &[String]) -> Option<String> {
+    let mut tokens = Vec::new();
+    for raw in terms {
+        for word in raw.split_whitespace() {
+            if word.chars().any(|c| c.is_alphanumeric()) {
+                let escaped = word.replace('"', "\"\"");
+                if word.chars().last().is_some_and(|c| c.is_alphanumeric()) {
+                    tokens.push(format!("\"{escaped}\"*"));
+                } else {
+                    tokens.push(format!("\"{escaped}\""));
+                }
+            }
+        }
+    }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" "))
+    }
+}
+
+/// Append SQL pushdown predicates for a parsed Gmail `SearchQuery` onto `from_sql` /
+/// `where_sql` / `bind_values`, returning an optional leading CTE prefix (materialized
+/// `fts_msgs` when free-text FTS5 pushdown is active).
+fn append_sqlite_search_pushdown(
+    pq: &crate::search::SearchQuery,
+    from_sql: &mut String,
+    where_sql: &mut String,
+    bind_values: &mut Vec<SqlValue>,
+) -> Option<String> {
+    let pred = crate::search::extract_sql_pushdown(pq);
+    let mut cte_sql = None;
+
+    if let Some(fts_query) = build_fts5_pushdown_query(&pred.text_terms) {
+        bind_values.push(SqlValue::Text(fts_query));
+        let p = bind_values.len();
+        cte_sql = Some(format!(
+            "WITH fts_msgs AS MATERIALIZED (\
+             SELECT DISTINCT f.message_id FROM messages_fts f \
+             WHERE f.mailbox_id = ?1 AND messages_fts MATCH ?{p})"
+        ));
+        from_sql.push_str(" INNER JOIN fts_msgs fm ON fm.message_id = m.id");
+    }
+
+    for needle in &pred.from {
+        bind_values.push(SqlValue::Text(escape_like_pattern(
+            &needle.to_ascii_lowercase(),
+        )));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(" AND LOWER(m.from_addr) LIKE ?{p} ESCAPE '\\'"));
+    }
+    for needle in &pred.to {
+        bind_values.push(SqlValue::Text(escape_like_pattern(
+            &needle.to_ascii_lowercase(),
+        )));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(
+            " AND LOWER(m.to_addrs_json) LIKE ?{p} ESCAPE '\\'"
+        ));
+    }
+    for needle in &pred.cc {
+        bind_values.push(SqlValue::Text(escape_like_pattern(
+            &needle.to_ascii_lowercase(),
+        )));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(
+            " AND LOWER(m.cc_addrs_json) LIKE ?{p} ESCAPE '\\'"
+        ));
+    }
+    for needle in &pred.bcc {
+        bind_values.push(SqlValue::Text(escape_like_pattern(
+            &needle.to_ascii_lowercase(),
+        )));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(
+            " AND LOWER(m.bcc_addrs_json) LIKE ?{p} ESCAPE '\\'"
+        ));
+    }
+    for needle in &pred.subject {
+        bind_values.push(SqlValue::Text(escape_like_pattern(
+            &needle.to_ascii_lowercase(),
+        )));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(" AND LOWER(m.subject) LIKE ?{p} ESCAPE '\\'"));
+    }
+    if pred.has_attachment {
+        where_sql.push_str(" AND m.has_attachments = 1");
+    }
+    for pattern in &pred.filenames {
+        if pattern.is_empty() {
+            where_sql.push_str(
+                " AND EXISTS (SELECT 1 FROM attachments a WHERE a.mailbox_id = m.mailbox_id AND a.message_id = m.id AND a.filename IS NOT NULL)",
+            );
+        } else {
+            bind_values.push(SqlValue::Text(escape_like_pattern(
+                &pattern.to_ascii_lowercase(),
+            )));
+            let p = bind_values.len();
+            where_sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM attachments a WHERE a.mailbox_id = m.mailbox_id AND a.message_id = m.id AND LOWER(a.filename) LIKE ?{p} ESCAPE '\\')"
+            ));
+        }
+    }
+    for pattern in &pred.excluded_filenames {
+        if pattern.is_empty() {
+            where_sql.push_str(
+                " AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.mailbox_id = m.mailbox_id AND a.message_id = m.id AND a.filename IS NOT NULL)",
+            );
+        } else {
+            bind_values.push(SqlValue::Text(escape_like_pattern(
+                &pattern.to_ascii_lowercase(),
+            )));
+            let p = bind_values.len();
+            where_sql.push_str(&format!(
+                " AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.mailbox_id = m.mailbox_id AND a.message_id = m.id AND LOWER(a.filename) LIKE ?{p} ESCAPE '\\')"
+            ));
+        }
+    }
+    if let Some(after) = pred.after_ms {
+        bind_values.push(SqlValue::Integer(after));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(" AND m.internal_date_ms >= ?{p}"));
+    }
+    if let Some(before) = pred.before_ms {
+        bind_values.push(SqlValue::Integer(before));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(" AND m.internal_date_ms < ?{p}"));
+    }
+    if let Some(larger) = pred.larger_than_bytes {
+        bind_values.push(SqlValue::Integer(larger));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(" AND m.size_estimate > ?{p}"));
+    }
+    if let Some(smaller) = pred.smaller_than_bytes {
+        bind_values.push(SqlValue::Integer(smaller));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(" AND m.size_estimate < ?{p}"));
+    }
+    if pred.is_unread {
+        bind_values.push(SqlValue::Text(LABEL_UNREAD.to_string()));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM message_labels ml_q WHERE ml_q.mailbox_id = m.mailbox_id AND ml_q.message_id = m.id AND ml_q.label_id = ?{p})"
+        ));
+    }
+    if pred.is_read {
+        bind_values.push(SqlValue::Text(LABEL_UNREAD.to_string()));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(
+            " AND NOT EXISTS (SELECT 1 FROM message_labels ml_q WHERE ml_q.mailbox_id = m.mailbox_id AND ml_q.message_id = m.id AND ml_q.label_id = ?{p})"
+        ));
+    }
+    if pred.is_starred {
+        bind_values.push(SqlValue::Text(LABEL_STARRED.to_string()));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM message_labels ml_q WHERE ml_q.mailbox_id = m.mailbox_id AND ml_q.message_id = m.id AND ml_q.label_id = ?{p})"
+        ));
+    }
+    if pred.is_important {
+        bind_values.push(SqlValue::Text(LABEL_IMPORTANT.to_string()));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM message_labels ml_q WHERE ml_q.mailbox_id = m.mailbox_id AND ml_q.message_id = m.id AND ml_q.label_id = ?{p})"
+        ));
+    }
+    if pred.is_draft {
+        bind_values.push(SqlValue::Text(LABEL_DRAFT.to_string()));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM message_labels ml_q WHERE ml_q.mailbox_id = m.mailbox_id AND ml_q.message_id = m.id AND ml_q.label_id = ?{p})"
+        ));
+    }
+
+    cte_sql
 }
 
 fn load_all_messages_filtered(
@@ -2859,23 +3181,20 @@ fn load_all_messages_filtered(
         || explicit_spam_trash
         || parsed_q.as_ref().is_some_and(|pq| pq.include_spam_trash);
 
-    let needs_raw = parsed_q
-        .as_ref()
-        .is_some_and(crate::search::query_uses_filename);
-    let cols = if needs_raw {
-        MESSAGE_FILENAME_SEARCH_COLUMNS
-    } else {
-        MESSAGE_SUMMARY_COLUMNS
-    };
-    let mut sql = format!("SELECT {cols} FROM messages m WHERE m.mailbox_id = ?1");
+    let mut from_sql = String::from("FROM messages m");
+    let mut where_sql = String::from("m.mailbox_id = ?1");
     let mut bind_values: Vec<SqlValue> = vec![SqlValue::Text(mailbox_id.to_string())];
+
+    let cte_sql = parsed_q.as_ref().and_then(|pq| {
+        append_sqlite_search_pushdown(pq, &mut from_sql, &mut where_sql, &mut bind_values)
+    });
 
     if !effective_include_spam_trash {
         bind_values.push(SqlValue::Text(LABEL_TRASH.to_string()));
         let p1 = bind_values.len();
         bind_values.push(SqlValue::Text(LABEL_SPAM.to_string()));
         let p2 = bind_values.len();
-        sql.push_str(&format!(
+        where_sql.push_str(&format!(
             " AND NOT EXISTS (SELECT 1 FROM message_labels ml_ex WHERE ml_ex.mailbox_id = m.mailbox_id AND ml_ex.message_id = m.id AND ml_ex.label_id IN (?{p1}, ?{p2}))"
         ));
     }
@@ -2883,21 +3202,23 @@ fn load_all_messages_filtered(
     for resolved in &resolved_labels {
         bind_values.push(SqlValue::Text(resolved.clone()));
         let p = bind_values.len();
-        sql.push_str(&format!(
+        where_sql.push_str(&format!(
             " AND EXISTS (SELECT 1 FROM message_labels ml_in WHERE ml_in.mailbox_id = m.mailbox_id AND ml_in.message_id = m.id AND ml_in.label_id = ?{p})"
         ));
     }
 
-    sql.push_str(" ORDER BY m.internal_date_ms DESC, m.id DESC");
+    let cte_prefix = cte_sql.map(|c| format!("{c} ")).unwrap_or_default();
+    let sql = format!(
+        "{cte_prefix}SELECT {MESSAGE_SUMMARY_COLUMNS} {from_sql} WHERE {where_sql} \
+         ORDER BY m.internal_date_ms DESC, m.id DESC"
+    );
 
     let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
-    let row_mapper = if needs_raw {
-        message_filename_search_from_row
-    } else {
-        message_summary_from_row
-    };
     let rows = stmt
-        .query_map(rusqlite::params_from_iter(bind_values.iter()), row_mapper)
+        .query_map(
+            rusqlite::params_from_iter(bind_values.iter()),
+            message_summary_from_row,
+        )
         .map_err(sql_err)?;
     let mut messages = Vec::new();
     for r in rows {
@@ -2911,7 +3232,20 @@ fn load_all_messages_filtered(
     }
 
     if let Some(ref pq) = parsed_q {
-        messages.retain(|m| crate::search::matches_message(pq, m));
+        let uses_filename = crate::search::query_uses_filename(pq);
+        let att_map = if uses_filename {
+            Some(load_attachment_filenames_for_messages(
+                conn, mailbox_id, &ids,
+            )?)
+        } else {
+            None
+        };
+        messages.retain(|m| {
+            let names = att_map
+                .as_ref()
+                .map(|map| map.get(&m.id).map(Vec::as_slice).unwrap_or(&[]));
+            crate::search::matches_message_with_attachments(pq, m, names)
+        });
     }
 
     Ok(messages)
@@ -2953,6 +3287,163 @@ fn write_setting<T: serde::Serialize>(
     )
     .map_err(sql_err)?;
     Ok(())
+}
+
+/// Single-pass label count aggregation query for `SqliteStore::list_labels`.
+/// Computes `messages_total`, `messages_unread`, `threads_total`, and `threads_unread`
+/// across all labels in one `GROUP BY ml.label_id` pass instead of 4 correlated scalar
+/// subqueries per label.
+const SQLITE_LIST_LABELS_SQL: &str = "\
+SELECT
+    l.id, l.name, l.label_type, l.message_list_visibility, l.label_list_visibility,
+    l.color_text, l.color_background, l.uid_validity, l.uid_next, l.upstream_label_id,
+    COALESCE(c.messages_total, 0) AS messages_total,
+    COALESCE(c.messages_unread, 0) AS messages_unread,
+    COALESCE(c.threads_total, 0) AS threads_total,
+    COALESCE(c.threads_unread, 0) AS threads_unread
+FROM labels l
+LEFT JOIN (
+    SELECT
+        ml.label_id,
+        COUNT(*) AS messages_total,
+        COUNT(mu.message_id) AS messages_unread,
+        COUNT(DISTINCT m.thread_id) AS threads_total,
+        COUNT(DISTINCT CASE WHEN mu.message_id IS NOT NULL THEN m.thread_id END) AS threads_unread
+    FROM message_labels ml
+    INNER JOIN messages m
+        ON m.mailbox_id = ml.mailbox_id AND m.id = ml.message_id
+    LEFT JOIN message_labels mu
+        ON mu.mailbox_id = ml.mailbox_id
+       AND mu.message_id = ml.message_id
+       AND mu.label_id = ?2
+    WHERE ml.mailbox_id = ?1
+    GROUP BY ml.label_id
+) c ON c.label_id = l.id
+WHERE l.mailbox_id = ?1
+ORDER BY CASE WHEN l.label_type = 'system' THEN 0 ELSE 1 END, l.name ASC";
+
+/// Build the SQLite query and bind values for `list_thread_summaries`.
+/// When `query.q` is non-empty, matching `thread_id`s are materialized ONCE in a CTE
+/// (`fts_threads AS MATERIALIZED` / `q_threads AS MATERIALIZED`) and joined via
+/// `INNER JOIN`, avoiding per-row correlated FTS5 subqueries.
+fn build_sqlite_list_thread_summaries_query(
+    mb: &str,
+    query: &AiThreadQuery,
+    resolved_label: Option<&str>,
+    effective_include_spam_trash: bool,
+    cursor: Option<(i64, String)>,
+    limit: usize,
+) -> (String, Vec<SqlValue>) {
+    let mut bind_values: Vec<SqlValue> = vec![SqlValue::Text(mb.to_string())];
+    let mut visible_where = String::from("m.mailbox_id = ?1");
+    if !effective_include_spam_trash {
+        bind_values.push(SqlValue::Text(LABEL_TRASH.to_string()));
+        let p1 = bind_values.len();
+        bind_values.push(SqlValue::Text(LABEL_SPAM.to_string()));
+        let p2 = bind_values.len();
+        visible_where.push_str(&format!(
+            " AND NOT EXISTS (SELECT 1 FROM message_labels ml_ex WHERE ml_ex.mailbox_id = m.mailbox_id AND ml_ex.message_id = m.id AND ml_ex.label_id IN (?{p1}, ?{p2}))"
+        ));
+    }
+
+    let mut ctes: Vec<String> = vec![format!(
+        "visible_msgs AS (SELECT m.id, m.thread_id, m.internal_date_ms FROM messages m WHERE {visible_where})"
+    )];
+    let mut from_sql = String::from("FROM visible_msgs vm");
+    let mut thread_where: Vec<String> = Vec::new();
+
+    if query.needs_reply.is_some() || query.waiting_on.is_some() {
+        from_sql.push_str(
+            " INNER JOIN thread_annotations ta ON ta.mailbox_id = ?1 AND ta.thread_id = vm.thread_id",
+        );
+        if let Some(nr) = query.needs_reply {
+            bind_values.push(SqlValue::Integer(if nr { 1 } else { 0 }));
+            let p = bind_values.len();
+            thread_where.push(format!("ta.needs_reply = ?{p}"));
+        }
+        if let Some(wo) = query.waiting_on {
+            bind_values.push(SqlValue::Text(wo.as_str().to_string()));
+            let p = bind_values.len();
+            thread_where.push(format!("ta.waiting_on = ?{p}"));
+        }
+    }
+
+    if let Some(raw_q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(fts_query) = build_fts5_query(raw_q) {
+            bind_values.push(SqlValue::Text(fts_query));
+            let p = bind_values.len();
+            ctes.push(format!(
+                "fts_threads AS MATERIALIZED (\
+                 SELECT DISTINCT mq.thread_id \
+                 FROM messages_fts f \
+                 INNER JOIN messages mq ON mq.mailbox_id = f.mailbox_id AND mq.id = f.message_id \
+                 WHERE f.mailbox_id = ?1 AND messages_fts MATCH ?{p})"
+            ));
+            from_sql.push_str(" INNER JOIN fts_threads ft ON ft.thread_id = vm.thread_id");
+        } else {
+            let pat = escape_like_pattern(&raw_q.to_ascii_lowercase());
+            bind_values.push(SqlValue::Text(pat));
+            let p = bind_values.len();
+            ctes.push(format!(
+                "q_threads AS MATERIALIZED (\
+                 SELECT DISTINCT mq.thread_id \
+                 FROM messages mq \
+                 WHERE mq.mailbox_id = ?1 AND (\
+                     LOWER(mq.subject) LIKE ?{p} ESCAPE '\\' \
+                     OR LOWER(mq.from_addr) LIKE ?{p} ESCAPE '\\' \
+                     OR LOWER(mq.text_body) LIKE ?{p} ESCAPE '\\' \
+                     OR LOWER(mq.snippet) LIKE ?{p} ESCAPE '\\'\
+                 ))"
+            ));
+            from_sql.push_str(" INNER JOIN q_threads qt ON qt.thread_id = vm.thread_id");
+        }
+    }
+
+    if let Some(req_label) = resolved_label {
+        bind_values.push(SqlValue::Text(req_label.to_string()));
+        let p = bind_values.len();
+        thread_where.push(format!(
+            "EXISTS (SELECT 1 FROM visible_msgs v_lbl INNER JOIN message_labels ml ON ml.mailbox_id = ?1 AND ml.message_id = v_lbl.id WHERE v_lbl.thread_id = vm.thread_id AND ml.label_id = ?{p})"
+        ));
+    }
+
+    if query.unread_only {
+        bind_values.push(SqlValue::Text(LABEL_UNREAD.to_string()));
+        let p = bind_values.len();
+        thread_where.push(format!(
+            "EXISTS (SELECT 1 FROM visible_msgs v_unr INNER JOIN message_labels ml ON ml.mailbox_id = ?1 AND ml.message_id = v_unr.id WHERE v_unr.thread_id = vm.thread_id AND ml.label_id = ?{p})"
+        ));
+    }
+
+    let mut having_sql = String::new();
+    if let Some((cursor_ts, cursor_id)) = cursor {
+        bind_values.push(SqlValue::Integer(cursor_ts));
+        let p_ts = bind_values.len();
+        bind_values.push(SqlValue::Text(cursor_id));
+        let p_id = bind_values.len();
+        having_sql = format!(
+            " HAVING (MAX(vm.internal_date_ms) < ?{p_ts} OR (MAX(vm.internal_date_ms) = ?{p_ts} AND vm.thread_id < ?{p_id}))"
+        );
+    }
+
+    bind_values.push(SqlValue::Integer((limit + 1) as i64));
+    let p_lim = bind_values.len();
+
+    let where_sql = if thread_where.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", thread_where.join(" AND "))
+    };
+    let sql = format!(
+        "WITH {} \
+         SELECT vm.thread_id, MAX(vm.internal_date_ms) AS max_ts \
+         {from_sql}{where_sql} \
+         GROUP BY vm.thread_id{having_sql} \
+         ORDER BY max_ts DESC, vm.thread_id DESC \
+         LIMIT ?{p_lim}",
+        ctes.join(", ")
+    );
+    (sql, bind_values)
 }
 
 // ============================================================================
@@ -3627,63 +4118,93 @@ impl MailStore for SqliteStore {
                 });
             }
 
-            // Complex Gmail `q=` fallback: still avoids loading `html_body` (and avoids
-            // `raw_rfc2822` unless `filename:` is present).
-            let needs_raw = parsed_q
-                .as_ref()
-                .is_some_and(crate::search::query_uses_filename);
-            let cols = if needs_raw {
-                MESSAGE_FILENAME_SEARCH_COLUMNS
-            } else {
-                MESSAGE_SUMMARY_COLUMNS
-            };
-            let mut sql = format!("SELECT {cols} FROM messages m WHERE m.mailbox_id = ?1");
+            // Gmail `q=` path: push SQL-friendly predicates (FTS5, filename EXISTS on
+            // attachments, from/to/cc/bcc/subject/date/size/has:attachment/is:*) into SQL
+            // without loading `raw_rfc2822` or `html_body`, run exact Rust post-filtering
+            // to collect matching `thread_id`s, then batch-load full visible thread messages.
+            let mut from_sql = String::from("FROM messages m");
+            let mut where_sql = String::from("m.mailbox_id = ?1");
             let mut bind_values: Vec<SqlValue> = vec![SqlValue::Text(mb.to_string())];
+            let cte_sql = parsed_q.as_ref().and_then(|pq| {
+                append_sqlite_search_pushdown(pq, &mut from_sql, &mut where_sql, &mut bind_values)
+            });
             if !effective_include_spam_trash {
                 bind_values.push(SqlValue::Text(LABEL_TRASH.to_string()));
                 let p1 = bind_values.len();
                 bind_values.push(SqlValue::Text(LABEL_SPAM.to_string()));
                 let p2 = bind_values.len();
-                sql.push_str(&format!(
+                where_sql.push_str(&format!(
                     " AND NOT EXISTS (SELECT 1 FROM message_labels ml_ex WHERE ml_ex.mailbox_id = m.mailbox_id AND ml_ex.message_id = m.id AND ml_ex.label_id IN (?{p1}, ?{p2}))"
                 ));
             }
-            sql.push_str(" ORDER BY m.internal_date_ms DESC, m.id DESC");
+            let cte_prefix = cte_sql.map(|c| format!("{c} ")).unwrap_or_default();
+            let sql = format!(
+                "{cte_prefix}SELECT {MESSAGE_SUMMARY_COLUMNS} {from_sql} WHERE {where_sql} \
+                 ORDER BY m.internal_date_ms DESC, m.id DESC"
+            );
             let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
-            let row_mapper = if needs_raw {
-                message_filename_search_from_row
-            } else {
-                message_summary_from_row
-            };
             let rows = stmt
-                .query_map(rusqlite::params_from_iter(bind_values.iter()), row_mapper)
+                .query_map(
+                    rusqlite::params_from_iter(bind_values.iter()),
+                    message_summary_from_row,
+                )
                 .map_err(sql_err)?;
-            let mut visible_msgs = Vec::new();
+            let mut candidate_msgs = Vec::new();
             for r in rows {
-                visible_msgs.push(r.map_err(sql_err)?);
+                candidate_msgs.push(r.map_err(sql_err)?);
             }
-            let ids: Vec<String> = visible_msgs.iter().map(|m| m.id.clone()).collect();
-            let mut label_map = load_labels_for_messages(conn, mb, &ids)?;
-            for m in &mut visible_msgs {
+            let cand_ids: Vec<String> = candidate_msgs.iter().map(|m| m.id.clone()).collect();
+            let mut label_map = load_labels_for_messages(conn, mb, &cand_ids)?;
+            for m in &mut candidate_msgs {
                 m.label_ids = label_map.remove(&m.id).unwrap_or_default();
             }
 
-            let mut by_thread: BTreeMap<String, Vec<StoredMessage>> = BTreeMap::new();
-            for msg in visible_msgs {
-                by_thread
-                    .entry(msg.thread_id.clone())
-                    .or_default()
-                    .push(msg);
+            let att_map = if parsed_q
+                .as_ref()
+                .is_some_and(crate::search::query_uses_filename)
+            {
+                Some(load_attachment_filenames_for_messages(conn, mb, &cand_ids)?)
+            } else {
+                None
+            };
+
+            let mut matched_thread_set = HashSet::new();
+            let mut matched_thread_ids = Vec::new();
+            for msg in &candidate_msgs {
+                if matched_thread_set.contains(&msg.thread_id) {
+                    continue;
+                }
+                let matched = match parsed_q {
+                    Some(ref pq) => {
+                        let names = att_map
+                            .as_ref()
+                            .map(|map| map.get(&msg.id).map(Vec::as_slice).unwrap_or(&[]));
+                        crate::search::matches_message_with_attachments(pq, msg, names)
+                    }
+                    None => true,
+                };
+                if matched && matched_thread_set.insert(msg.thread_id.clone()) {
+                    matched_thread_ids.push(msg.thread_id.clone());
+                }
             }
 
-            let mut matching_threads: Vec<(i64, StoredThreadDetail)> = Vec::new();
-            for (tid, mut msgs) in by_thread {
-                msgs.sort_by(|a, b| {
-                    a.internal_date_ms
-                        .cmp(&b.internal_date_ms)
-                        .then_with(|| a.id.cmp(&b.id))
+            if matched_thread_ids.is_empty() {
+                return Ok(ThreadListPage {
+                    threads: Vec::new(),
+                    next_page_token: None,
+                    result_size_estimate: 0,
                 });
+            }
 
+            let by_thread = load_messages_for_threads_summary(
+                conn,
+                mb,
+                &matched_thread_ids,
+                effective_include_spam_trash,
+            )?;
+
+            let mut matching_threads: Vec<(i64, StoredThreadDetail)> = Vec::new();
+            for (tid, msgs) in by_thread {
                 if !required_labels.is_empty() {
                     let thread_labels: HashSet<&String> =
                         msgs.iter().flat_map(|m| m.label_ids.iter()).collect();
@@ -3693,11 +4214,6 @@ impl MailStore for SqliteStore {
                     {
                         continue;
                     }
-                }
-                if let Some(ref pq) = parsed_q
-                    && !msgs.iter().any(|m| crate::search::matches_message(pq, m))
-                {
-                    continue;
                 }
 
                 let max_ts = msgs.iter().map(|m| m.internal_date_ms).max().unwrap_or(0);
@@ -3737,6 +4253,18 @@ impl MailStore for SqliteStore {
     async fn get_thread(&self, thread_id: &str) -> AppResult<Option<StoredThreadDetail>> {
         let thread_id = thread_id.to_string();
         self.run_blocking(move |conn, mb| load_thread_detail_conn(conn, mb, &thread_id))
+            .await
+    }
+
+    async fn get_threads_metadata(
+        &self,
+        thread_ids: &[String],
+    ) -> AppResult<HashMap<String, Vec<StoredMessage>>> {
+        if thread_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let thread_ids = thread_ids.to_vec();
+        self.run_blocking(move |conn, mb| load_messages_for_threads_metadata(conn, mb, &thread_ids))
             .await
     }
 
@@ -3846,32 +4374,7 @@ impl MailStore for SqliteStore {
 
     async fn list_labels(&self) -> AppResult<Vec<StoredLabel>> {
         self.run_blocking(|conn, mb| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT
-                        l.id, l.name, l.label_type, l.message_list_visibility, l.label_list_visibility,
-                        l.color_text, l.color_background, l.uid_validity, l.uid_next, l.upstream_label_id,
-                        (SELECT COUNT(*) FROM message_labels ml
-                         WHERE ml.mailbox_id = l.mailbox_id AND ml.label_id = l.id) AS messages_total,
-                        (SELECT COUNT(*) FROM message_labels ml
-                         INNER JOIN message_labels mu
-                            ON mu.mailbox_id = ml.mailbox_id AND mu.message_id = ml.message_id AND mu.label_id = ?2
-                         WHERE ml.mailbox_id = l.mailbox_id AND ml.label_id = l.id) AS messages_unread,
-                        (SELECT COUNT(DISTINCT m.thread_id) FROM message_labels ml
-                         INNER JOIN messages m
-                            ON m.mailbox_id = ml.mailbox_id AND m.id = ml.message_id
-                         WHERE ml.mailbox_id = l.mailbox_id AND ml.label_id = l.id) AS threads_total,
-                        (SELECT COUNT(DISTINCT m.thread_id) FROM message_labels ml
-                         INNER JOIN messages m
-                            ON m.mailbox_id = ml.mailbox_id AND m.id = ml.message_id
-                         INNER JOIN message_labels mu
-                            ON mu.mailbox_id = ml.mailbox_id AND mu.message_id = ml.message_id AND mu.label_id = ?2
-                         WHERE ml.mailbox_id = l.mailbox_id AND ml.label_id = l.id) AS threads_unread
-                     FROM labels l
-                     WHERE l.mailbox_id = ?1
-                     ORDER BY CASE WHEN l.label_type = 'system' THEN 0 ELSE 1 END, l.name ASC",
-                )
-                .map_err(sql_err)?;
+            let mut stmt = conn.prepare(SQLITE_LIST_LABELS_SQL).map_err(sql_err)?;
             let rows = stmt
                 .query_map(params![mb, LABEL_UNREAD], label_from_row)
                 .map_err(sql_err)?;
@@ -4313,18 +4816,16 @@ impl MailStore for SqliteStore {
                 });
             }
 
-            let needs_raw = parsed_q
-                .as_ref()
-                .is_some_and(crate::search::query_uses_filename);
-            let cols = if needs_raw {
-                MESSAGE_FILENAME_SEARCH_COLUMNS
-            } else {
-                MESSAGE_SUMMARY_COLUMNS
-            };
+            let mut from_sql = String::from(
+                "FROM drafts d INNER JOIN messages m ON m.mailbox_id = d.mailbox_id AND m.id = d.message_id",
+            );
+            let cte_sql = parsed_q.as_ref().and_then(|pq| {
+                append_sqlite_search_pushdown(pq, &mut from_sql, &mut where_sql, &mut bind_values)
+            });
+            let cte_prefix = cte_sql.map(|c| format!("{c} ")).unwrap_or_default();
             let sql = format!(
-                "SELECT d.id AS draft_id, d.updated_at_ms, {cols} \
-                 FROM drafts d \
-                 INNER JOIN messages m ON m.mailbox_id = d.mailbox_id AND m.id = d.message_id \
+                "{cte_prefix}SELECT d.id AS draft_id, d.updated_at_ms, {MESSAGE_SUMMARY_COLUMNS} \
+                 {from_sql} \
                  WHERE {where_sql} \
                  ORDER BY d.updated_at_ms DESC, d.id DESC"
             );
@@ -4333,11 +4834,7 @@ impl MailStore for SqliteStore {
                 .query_map(rusqlite::params_from_iter(bind_values.iter()), |row| {
                     let draft_id: String = row.get("draft_id")?;
                     let updated_ms: i64 = row.get("updated_at_ms")?;
-                    let msg = if needs_raw {
-                        message_filename_search_from_row(row)?
-                    } else {
-                        message_summary_from_row(row)?
-                    };
+                    let msg = message_summary_from_row(row)?;
                     Ok((draft_id, updated_ms, msg))
                 })
                 .map_err(sql_err)?;
@@ -4348,14 +4845,25 @@ impl MailStore for SqliteStore {
             }
             let msg_ids: Vec<String> = raw.iter().map(|(_, _, m)| m.id.clone()).collect();
             let mut label_map = load_labels_for_messages(conn, mb, &msg_ids)?;
+            let att_map = if parsed_q
+                .as_ref()
+                .is_some_and(crate::search::query_uses_filename)
+            {
+                Some(load_attachment_filenames_for_messages(conn, mb, &msg_ids)?)
+            } else {
+                None
+            };
 
             let mut drafts = Vec::new();
             for (draft_id, updated_ms, mut msg) in raw {
                 msg.label_ids = label_map.remove(&msg.id).unwrap_or_default();
-                if let Some(ref pq) = parsed_q
-                    && !crate::search::matches_message(pq, &msg)
-                {
-                    continue;
+                if let Some(ref pq) = parsed_q {
+                    let names = att_map
+                        .as_ref()
+                        .map(|map| map.get(&msg.id).map(Vec::as_slice).unwrap_or(&[]));
+                    if !crate::search::matches_message_with_attachments(pq, &msg, names) {
+                        continue;
+                    }
                 }
                 drafts.push(StoredDraft {
                     id: draft_id,
@@ -4698,9 +5206,9 @@ impl MailStore for SqliteStore {
             };
 
             let resolved_label = match query.label.as_deref() {
-                Some(l) if !l.trim().is_empty() => Some(
-                    resolve_existing_label_id(conn, mb, l)?.unwrap_or_else(|| l.to_string()),
-                ),
+                Some(l) if !l.trim().is_empty() => {
+                    Some(resolve_existing_label_id(conn, mb, l)?.unwrap_or_else(|| l.to_string()))
+                }
                 _ => None,
             };
             let explicit_spam_trash = resolved_label.as_deref().is_some_and(|l| {
@@ -4708,96 +5216,13 @@ impl MailStore for SqliteStore {
             });
             let effective_include_spam_trash = query.include_spam_trash || explicit_spam_trash;
 
-            let mut bind_values: Vec<SqlValue> = vec![SqlValue::Text(mb.to_string())];
-            let mut visible_where = String::from("m.mailbox_id = ?1");
-            if !effective_include_spam_trash {
-                bind_values.push(SqlValue::Text(LABEL_TRASH.to_string()));
-                let p1 = bind_values.len();
-                bind_values.push(SqlValue::Text(LABEL_SPAM.to_string()));
-                let p2 = bind_values.len();
-                visible_where.push_str(&format!(
-                    " AND NOT EXISTS (SELECT 1 FROM message_labels ml_ex WHERE ml_ex.mailbox_id = m.mailbox_id AND ml_ex.message_id = m.id AND ml_ex.label_id IN (?{p1}, ?{p2}))"
-                ));
-            }
-
-            let mut from_sql = String::from("FROM visible_msgs vm");
-            let mut thread_where: Vec<String> = Vec::new();
-
-            if query.needs_reply.is_some() || query.waiting_on.is_some() {
-                from_sql.push_str(
-                    " INNER JOIN thread_annotations ta ON ta.mailbox_id = ?1 AND ta.thread_id = vm.thread_id",
-                );
-                if let Some(nr) = query.needs_reply {
-                    bind_values.push(SqlValue::Integer(if nr { 1 } else { 0 }));
-                    let p = bind_values.len();
-                    thread_where.push(format!("ta.needs_reply = ?{p}"));
-                }
-                if let Some(wo) = query.waiting_on {
-                    bind_values.push(SqlValue::Text(wo.as_str().to_string()));
-                    let p = bind_values.len();
-                    thread_where.push(format!("ta.waiting_on = ?{p}"));
-                }
-            }
-
-            if let Some(raw_q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                if let Some(fts_query) = build_fts5_query(raw_q) {
-                    bind_values.push(SqlValue::Text(fts_query));
-                    let p = bind_values.len();
-                    thread_where.push(format!(
-                        "EXISTS (SELECT 1 FROM messages mq INNER JOIN messages_fts f ON f.mailbox_id = mq.mailbox_id AND f.message_id = mq.id WHERE mq.mailbox_id = ?1 AND mq.thread_id = vm.thread_id AND messages_fts MATCH ?{p})"
-                    ));
-                } else {
-                    let pat = escape_like_pattern(&raw_q.to_ascii_lowercase());
-                    bind_values.push(SqlValue::Text(pat));
-                    let p = bind_values.len();
-                    thread_where.push(format!(
-                        "EXISTS (SELECT 1 FROM messages mq WHERE mq.mailbox_id = ?1 AND mq.thread_id = vm.thread_id AND (LOWER(mq.subject) LIKE ?{p} ESCAPE '\\' OR LOWER(mq.from_addr) LIKE ?{p} ESCAPE '\\' OR LOWER(mq.text_body) LIKE ?{p} ESCAPE '\\' OR LOWER(mq.snippet) LIKE ?{p} ESCAPE '\\'))"
-                    ));
-                }
-            }
-
-            if let Some(ref req_label) = resolved_label {
-                bind_values.push(SqlValue::Text(req_label.clone()));
-                let p = bind_values.len();
-                thread_where.push(format!(
-                    "EXISTS (SELECT 1 FROM visible_msgs v_lbl INNER JOIN message_labels ml ON ml.mailbox_id = ?1 AND ml.message_id = v_lbl.id WHERE v_lbl.thread_id = vm.thread_id AND ml.label_id = ?{p})"
-                ));
-            }
-
-            if query.unread_only {
-                bind_values.push(SqlValue::Text(LABEL_UNREAD.to_string()));
-                let p = bind_values.len();
-                thread_where.push(format!(
-                    "EXISTS (SELECT 1 FROM visible_msgs v_unr INNER JOIN message_labels ml ON ml.mailbox_id = ?1 AND ml.message_id = v_unr.id WHERE v_unr.thread_id = vm.thread_id AND ml.label_id = ?{p})"
-                ));
-            }
-
-            let mut having_sql = String::new();
-            if let Some((cursor_ts, cursor_id)) = cursor {
-                bind_values.push(SqlValue::Integer(cursor_ts));
-                let p_ts = bind_values.len();
-                bind_values.push(SqlValue::Text(cursor_id));
-                let p_id = bind_values.len();
-                having_sql = format!(
-                    " HAVING (MAX(vm.internal_date_ms) < ?{p_ts} OR (MAX(vm.internal_date_ms) = ?{p_ts} AND vm.thread_id < ?{p_id}))"
-                );
-            }
-
-            bind_values.push(SqlValue::Integer((limit + 1) as i64));
-            let p_lim = bind_values.len();
-
-            let where_sql = if thread_where.is_empty() {
-                String::new()
-            } else {
-                format!(" WHERE {}", thread_where.join(" AND "))
-            };
-            let sql = format!(
-                "WITH visible_msgs AS (SELECT m.id, m.thread_id, m.internal_date_ms FROM messages m WHERE {visible_where}) \
-                 SELECT vm.thread_id, MAX(vm.internal_date_ms) AS max_ts \
-                 {from_sql}{where_sql} \
-                 GROUP BY vm.thread_id{having_sql} \
-                 ORDER BY max_ts DESC, vm.thread_id DESC \
-                 LIMIT ?{p_lim}"
+            let (sql, bind_values) = build_sqlite_list_thread_summaries_query(
+                mb,
+                &query,
+                resolved_label.as_deref(),
+                effective_include_spam_trash,
+                cursor,
+                limit,
             );
 
             let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
@@ -4881,6 +5306,18 @@ impl MailStore for SqliteStore {
     async fn get_thread_annotation(&self, thread_id: &str) -> AppResult<Option<ThreadAnnotation>> {
         let thread_id = thread_id.to_string();
         self.run_blocking(move |conn, mb| load_thread_annotation_conn(conn, mb, &thread_id))
+            .await
+    }
+
+    async fn get_thread_annotations(
+        &self,
+        thread_ids: &[String],
+    ) -> AppResult<HashMap<String, ThreadAnnotation>> {
+        if thread_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let thread_ids = thread_ids.to_vec();
+        self.run_blocking(move |conn, mb| load_thread_annotations_for_ids(conn, mb, &thread_ids))
             .await
     }
 
@@ -6903,6 +7340,18 @@ impl MailStore for SqliteStore {
             .map_err(sql_err)
         })
         .await
+    }
+
+    async fn get_contacts_by_emails(
+        &self,
+        emails: &[String],
+    ) -> AppResult<HashMap<String, ContactRecord>> {
+        if emails.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let emails = emails.to_vec();
+        self.run_blocking(move |conn, mb| load_contacts_by_emails_conn(conn, mb, &emails))
+            .await
     }
 
     async fn list_contacts(&self, query: &ContactQuery) -> AppResult<Vec<ContactRecord>> {
@@ -9512,5 +9961,198 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(bad, AppError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn sqlite_list_thread_summaries_with_q_materializes_fts_without_correlated_subquery() {
+        let store = SqliteStore::open_in_memory("me@example.com").unwrap();
+        let m1 = store
+            .insert_message(sample_message(
+                "Quarterly Budget Review",
+                "alice@example.com",
+                "Please review the Q4 budget spreadsheet.",
+                1_700_000_001_000,
+            ))
+            .await
+            .unwrap();
+        let mut m2_in = sample_message(
+            "Re: Quarterly Budget Review",
+            "bob@example.com",
+            "Looks good to me.",
+            1_700_000_002_000,
+        );
+        m2_in.thread_id = Some(m1.thread_id.clone());
+        store.insert_message(m2_in).await.unwrap();
+
+        let _m3 = store
+            .insert_message(sample_message(
+                "Unrelated Lunch Plans",
+                "carol@example.com",
+                "Tacos at noon?",
+                1_700_000_003_000,
+            ))
+            .await
+            .unwrap();
+
+        store
+            .run_blocking(|conn, mb| {
+                for raw_q in ["budget", "!!!"] {
+                    let query = AiThreadQuery {
+                        q: Some(raw_q.to_string()),
+                        label: Some(LABEL_INBOX.to_string()),
+                        unread_only: true,
+                        limit: 20,
+                        ..Default::default()
+                    };
+                    let (sql, bind_values) = build_sqlite_list_thread_summaries_query(
+                        mb,
+                        &query,
+                        Some(LABEL_INBOX),
+                        false,
+                        None,
+                        20,
+                    );
+                    let explain = format!("EXPLAIN QUERY PLAN {sql}");
+                    let mut stmt = conn.prepare(&explain).map_err(sql_err)?;
+                    let details: Vec<String> = stmt
+                        .query_map(rusqlite::params_from_iter(bind_values.iter()), |row| {
+                            row.get::<_, String>(3)
+                        })
+                        .map_err(sql_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(sql_err)?;
+                    let joined = details.join(" | ");
+                    let upper = joined.to_ascii_uppercase();
+                    if raw_q == "budget" {
+                        assert!(
+                            upper.contains("MATERIALIZE FTS_THREADS"),
+                            "expected MATERIALIZE fts_threads for q={raw_q}, got: {joined}"
+                        );
+                        // Ensure messages_fts is never scanned inside a correlated scalar subquery
+                        let mut in_correlated = false;
+                        for line in &details {
+                            let lu = line.to_ascii_uppercase();
+                            if lu.contains("CORRELATED SCALAR SUBQUERY") {
+                                in_correlated = true;
+                            } else if !lu.starts_with("SEARCH") && !lu.starts_with("SCAN") {
+                                in_correlated = false;
+                            }
+                            assert!(
+                                !(in_correlated && lu.contains("MESSAGES_FTS")),
+                                "unexpected correlated FTS5 scan for q={raw_q}: {joined}"
+                            );
+                        }
+                    } else {
+                        assert!(
+                            upper.contains("MATERIALIZE Q_THREADS"),
+                            "expected MATERIALIZE q_threads for punctuation q={raw_q}, got: {joined}"
+                        );
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let page = store
+            .list_thread_summaries(&AiThreadQuery {
+                q: Some("budget".to_string()),
+                label: Some(LABEL_INBOX.to_string()),
+                unread_only: true,
+                limit: 20,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.threads.len(), 1);
+        assert_eq!(page.threads[0].id, m1.thread_id);
+        assert_eq!(page.threads[0].message_count, 2);
+    }
+
+    #[tokio::test]
+    async fn sqlite_list_labels_uses_single_pass_group_by_without_correlated_subqueries() {
+        let store = SqliteStore::open_in_memory("me@example.com").unwrap();
+        let custom = store
+            .create_label(NewLabelInput {
+                name: "Projects/Perf".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let empty_custom = store
+            .create_label(NewLabelInput {
+                name: "Projects/Empty".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Thread 1: 2 messages in INBOX + custom (1 unread, 1 read)
+        let mut m1_in = sample_message("T1 M1", "a@example.com", "body 1", 1_700_000_001_000);
+        m1_in.label_ids = vec![
+            LABEL_INBOX.to_string(),
+            LABEL_UNREAD.to_string(),
+            custom.id.clone(),
+        ];
+        let m1 = store.insert_message(m1_in).await.unwrap();
+
+        let mut m2_in = sample_message("T1 M2", "b@example.com", "body 2", 1_700_000_002_000);
+        m2_in.thread_id = Some(m1.thread_id.clone());
+        m2_in.label_ids = vec![LABEL_INBOX.to_string(), custom.id.clone()];
+        store.insert_message(m2_in).await.unwrap();
+
+        // Thread 2: 1 read message in INBOX
+        let mut m3_in = sample_message("T2 M1", "c@example.com", "body 3", 1_700_000_003_000);
+        m3_in.label_ids = vec![LABEL_INBOX.to_string()];
+        store.insert_message(m3_in).await.unwrap();
+
+        // Verify EXPLAIN QUERY PLAN has NO correlated scalar subqueries
+        store
+            .run_blocking(|conn, mb| {
+                let explain = format!("EXPLAIN QUERY PLAN {SQLITE_LIST_LABELS_SQL}");
+                let mut stmt = conn.prepare(&explain).map_err(sql_err)?;
+                let details: Vec<String> = stmt
+                    .query_map(params![mb, LABEL_UNREAD], |row| row.get::<_, String>(3))
+                    .map_err(sql_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(sql_err)?;
+                let joined = details.join(" | ");
+                let upper = joined.to_ascii_uppercase();
+                assert!(
+                    !upper.contains("CORRELATED SCALAR SUBQUERY"),
+                    "list_labels must not use correlated scalar subqueries, got: {joined}"
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // Verify single-pass counts match get_label(id) for every label
+        let labels = store.list_labels().await.unwrap();
+        let inbox = labels.iter().find(|l| l.id == LABEL_INBOX).unwrap();
+        assert_eq!(inbox.messages_total, 3);
+        assert_eq!(inbox.messages_unread, 1);
+        assert_eq!(inbox.threads_total, 2);
+        assert_eq!(inbox.threads_unread, 1);
+
+        let perf_lbl = labels.iter().find(|l| l.id == custom.id).unwrap();
+        assert_eq!(perf_lbl.messages_total, 2);
+        assert_eq!(perf_lbl.messages_unread, 1);
+        assert_eq!(perf_lbl.threads_total, 1);
+        assert_eq!(perf_lbl.threads_unread, 1);
+
+        let empty_lbl = labels.iter().find(|l| l.id == empty_custom.id).unwrap();
+        assert_eq!(empty_lbl.messages_total, 0);
+        assert_eq!(empty_lbl.messages_unread, 0);
+        assert_eq!(empty_lbl.threads_total, 0);
+        assert_eq!(empty_lbl.threads_unread, 0);
+
+        for lbl in &labels {
+            let single = store.get_label(&lbl.id).await.unwrap().unwrap();
+            assert_eq!(lbl.messages_total, single.messages_total);
+            assert_eq!(lbl.messages_unread, single.messages_unread);
+            assert_eq!(lbl.threads_total, single.threads_total);
+            assert_eq!(lbl.threads_unread, single.threads_unread);
+        }
     }
 }

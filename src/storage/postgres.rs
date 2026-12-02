@@ -3,7 +3,7 @@
 //! Compiled only when the optional `postgres` Cargo feature is enabled (`--features postgres`).
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -1699,6 +1699,16 @@ const MESSAGE_SUMMARY_COLUMNS: &str = "\
     m.upstream_thread_id, m.source, m.all_mail_uid, m.is_answered, m.is_deleted, \
     m.unsubscribe_json";
 
+/// Ultra-lightweight metadata projection for thread-level briefing/triage inspection
+/// omitting `raw_rfc2822`, `html_body`, and `text_body`.
+const MESSAGE_METADATA_COLUMNS: &str = "\
+    m.id, m.thread_id, m.snippet, m.history_id, m.internal_date_ms, m.size_estimate, \
+    m.subject, m.from_addr, m.to_addrs_json, m.cc_addrs_json, m.bcc_addrs_json, \
+    m.has_attachments, m.rfc822_message_id, m.in_reply_to, \
+    m.references_header, m.resend_id, m.delivery_status, m.upstream_gmail_id, \
+    m.upstream_thread_id, m.source, m.all_mail_uid, m.is_answered, m.is_deleted, \
+    m.unsubscribe_json";
+
 /// Column projection for `search_messages_ai` omitting `raw_rfc2822` while keeping `html_body`.
 const MESSAGE_SEARCH_COLUMNS: &str = "\
     m.id, m.thread_id, m.snippet, m.history_id, m.internal_date_ms, m.size_estimate, \
@@ -1708,20 +1718,16 @@ const MESSAGE_SEARCH_COLUMNS: &str = "\
     m.upstream_thread_id, m.source, m.all_mail_uid, m.is_answered, m.is_deleted, \
     m.unsubscribe_json";
 
-/// Column projection for `filename:` search fallback (includes `raw_rfc2822`, omits `html_body`).
-const MESSAGE_FILENAME_SEARCH_COLUMNS: &str = "\
-    m.id, m.thread_id, m.raw_rfc2822, m.snippet, m.history_id, m.internal_date_ms, m.size_estimate, \
-    m.subject, m.from_addr, m.to_addrs_json, m.cc_addrs_json, m.bcc_addrs_json, \
-    m.text_body, m.has_attachments, m.rfc822_message_id, m.in_reply_to, \
-    m.references_header, m.resend_id, m.delivery_status, m.upstream_gmail_id, \
-    m.upstream_thread_id, m.source, m.all_mail_uid, m.is_answered, m.is_deleted, \
-    m.unsubscribe_json";
-
 fn decode_unsubscribe_json(raw: Option<String>) -> Option<UnsubscribeInfo> {
     raw.and_then(|s| serde_json::from_str::<UnsubscribeInfo>(&s).ok())
 }
 
-fn message_from_row_opts(row: &Row, include_raw: bool, include_html: bool) -> StoredMessage {
+fn message_from_row_opts(
+    row: &Row,
+    include_raw: bool,
+    include_html: bool,
+    include_text: bool,
+) -> StoredMessage {
     let to_json: String = row.get("to_addrs_json");
     let cc_json: String = row.get("cc_addrs_json");
     let bcc_json: String = row.get("bcc_addrs_json");
@@ -1748,7 +1754,11 @@ fn message_from_row_opts(row: &Row, include_raw: bool, include_html: bool) -> St
         to_addrs,
         cc_addrs,
         bcc_addrs,
-        text_body: row.get("text_body"),
+        text_body: if include_text {
+            row.get("text_body")
+        } else {
+            String::new()
+        },
         html_body: if include_html {
             row.get("html_body")
         } else {
@@ -1771,19 +1781,45 @@ fn message_from_row_opts(row: &Row, include_raw: bool, include_html: bool) -> St
 }
 
 fn message_from_row(row: &Row) -> StoredMessage {
-    message_from_row_opts(row, true, true)
+    message_from_row_opts(row, true, true, true)
 }
 
 fn message_summary_from_row(row: &Row) -> StoredMessage {
-    message_from_row_opts(row, false, false)
+    message_from_row_opts(row, false, false, true)
+}
+
+fn message_metadata_from_row(row: &Row) -> StoredMessage {
+    message_from_row_opts(row, false, false, false)
 }
 
 fn message_search_from_row(row: &Row) -> StoredMessage {
-    message_from_row_opts(row, false, true)
+    message_from_row_opts(row, false, true, true)
 }
 
-fn message_filename_search_from_row(row: &Row) -> StoredMessage {
-    message_from_row_opts(row, true, false)
+/// Batch-load attachment filenames (no `data` BYTEA payloads) for `message_ids`.
+async fn load_attachment_filenames_for_messages(
+    client: &impl GenericClient,
+    mailbox_id: &str,
+    message_ids: &[String],
+) -> AppResult<HashMap<String, Vec<String>>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    if message_ids.is_empty() {
+        return Ok(map);
+    }
+    let rows = client
+        .query(
+            "SELECT message_id, filename FROM attachments \
+             WHERE mailbox_id = $1 AND filename IS NOT NULL AND message_id = ANY($2)",
+            &[&mailbox_id, &message_ids],
+        )
+        .await
+        .map_err(pg_err)?;
+    for row in rows {
+        let mid: String = row.get(0);
+        let fname: String = row.get(1);
+        map.entry(mid).or_default().push(fname);
+    }
+    Ok(map)
 }
 
 async fn load_message_by_id(
@@ -3034,41 +3070,53 @@ fn has_spam_or_trash_label(labels: &[String]) -> bool {
         .any(|l| l.eq_ignore_ascii_case(LABEL_TRASH) || l.eq_ignore_ascii_case(LABEL_SPAM))
 }
 
-async fn load_messages_for_threads_summary(
+async fn load_messages_for_threads_cols(
     client: &impl GenericClient,
     mailbox_id: &str,
     thread_ids: &[String],
     include_spam_trash: bool,
+    cols: &str,
+    row_mapper: fn(&Row) -> StoredMessage,
 ) -> AppResult<HashMap<String, Vec<StoredMessage>>> {
     let mut by_thread: HashMap<String, Vec<StoredMessage>> = HashMap::new();
     if thread_ids.is_empty() {
         return Ok(by_thread);
     }
 
+    let mut seen = HashSet::new();
+    let unique: Vec<String> = thread_ids
+        .iter()
+        .filter(|tid| !tid.is_empty() && seen.insert(tid.as_str()))
+        .cloned()
+        .collect();
+    if unique.is_empty() {
+        return Ok(by_thread);
+    }
+
     let rows = if include_spam_trash {
         let sql = format!(
-            "SELECT {MESSAGE_SUMMARY_COLUMNS} FROM messages m \
+            "SELECT {cols} FROM messages m \
              WHERE m.mailbox_id = $1 AND m.thread_id = ANY($2) \
              ORDER BY m.internal_date_ms ASC, m.id ASC"
         );
         client
-            .query(&sql, &[&mailbox_id, &thread_ids])
+            .query(&sql, &[&mailbox_id, &unique])
             .await
             .map_err(pg_err)?
     } else {
         let sql = format!(
-            "SELECT {MESSAGE_SUMMARY_COLUMNS} FROM messages m \
+            "SELECT {cols} FROM messages m \
              WHERE m.mailbox_id = $1 AND m.thread_id = ANY($2) \
                AND NOT EXISTS (SELECT 1 FROM message_labels ml_ex WHERE ml_ex.mailbox_id = m.mailbox_id AND ml_ex.message_id = m.id AND ml_ex.label_id IN ($3, $4)) \
              ORDER BY m.internal_date_ms ASC, m.id ASC"
         );
         client
-            .query(&sql, &[&mailbox_id, &thread_ids, &LABEL_TRASH, &LABEL_SPAM])
+            .query(&sql, &[&mailbox_id, &unique, &LABEL_TRASH, &LABEL_SPAM])
             .await
             .map_err(pg_err)?
     };
 
-    let mut messages: Vec<StoredMessage> = rows.iter().map(message_summary_from_row).collect();
+    let mut messages: Vec<StoredMessage> = rows.iter().map(row_mapper).collect();
     let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
     let mut label_map = load_labels_for_messages(client, mailbox_id, &ids).await?;
     for mut m in messages.drain(..) {
@@ -3076,6 +3124,179 @@ async fn load_messages_for_threads_summary(
         by_thread.entry(m.thread_id.clone()).or_default().push(m);
     }
     Ok(by_thread)
+}
+
+async fn load_messages_for_threads_summary(
+    client: &impl GenericClient,
+    mailbox_id: &str,
+    thread_ids: &[String],
+    include_spam_trash: bool,
+) -> AppResult<HashMap<String, Vec<StoredMessage>>> {
+    load_messages_for_threads_cols(
+        client,
+        mailbox_id,
+        thread_ids,
+        include_spam_trash,
+        MESSAGE_SUMMARY_COLUMNS,
+        message_summary_from_row,
+    )
+    .await
+}
+
+async fn load_messages_for_threads_metadata(
+    client: &impl GenericClient,
+    mailbox_id: &str,
+    thread_ids: &[String],
+) -> AppResult<HashMap<String, Vec<StoredMessage>>> {
+    load_messages_for_threads_cols(
+        client,
+        mailbox_id,
+        thread_ids,
+        true,
+        MESSAGE_METADATA_COLUMNS,
+        message_metadata_from_row,
+    )
+    .await
+}
+
+async fn append_postgres_search_pushdown(
+    client: &impl GenericClient,
+    pq: &crate::search::SearchQuery,
+    where_sql: &mut String,
+    bind_values: &mut Vec<Box<dyn ToSql + Sync + Send>>,
+) -> AppResult<()> {
+    let pred = crate::search::extract_sql_pushdown(pq);
+
+    if !pred.text_terms.is_empty() {
+        let joined = pred.text_terms.join(" ");
+        let has_tsquery: bool = client
+            .query_one(
+                "SELECT plainto_tsquery('english', $1) <> ''::tsquery",
+                &[&joined],
+            )
+            .await
+            .map_err(pg_err)?
+            .get(0);
+        if has_tsquery {
+            bind_values.push(Box::new(joined));
+            let p = bind_values.len();
+            where_sql.push_str(&format!(
+                " AND m.search_tsv @@ plainto_tsquery('english', ${p})"
+            ));
+        }
+    }
+
+    for needle in &pred.from {
+        bind_values.push(Box::new(escape_like_pattern(needle)));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(" AND m.from_addr ILIKE ${p} ESCAPE '\\'"));
+    }
+    for needle in &pred.to {
+        bind_values.push(Box::new(escape_like_pattern(needle)));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(" AND m.to_addrs_json ILIKE ${p} ESCAPE '\\'"));
+    }
+    for needle in &pred.cc {
+        bind_values.push(Box::new(escape_like_pattern(needle)));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(" AND m.cc_addrs_json ILIKE ${p} ESCAPE '\\'"));
+    }
+    for needle in &pred.bcc {
+        bind_values.push(Box::new(escape_like_pattern(needle)));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(" AND m.bcc_addrs_json ILIKE ${p} ESCAPE '\\'"));
+    }
+    for needle in &pred.subject {
+        bind_values.push(Box::new(escape_like_pattern(needle)));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(" AND m.subject ILIKE ${p} ESCAPE '\\'"));
+    }
+    if pred.has_attachment {
+        where_sql.push_str(" AND m.has_attachments = TRUE");
+    }
+    for pattern in &pred.filenames {
+        if pattern.is_empty() {
+            where_sql.push_str(
+                " AND EXISTS (SELECT 1 FROM attachments a WHERE a.mailbox_id = m.mailbox_id AND a.message_id = m.id AND a.filename IS NOT NULL)",
+            );
+        } else {
+            bind_values.push(Box::new(escape_like_pattern(pattern)));
+            let p = bind_values.len();
+            where_sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM attachments a WHERE a.mailbox_id = m.mailbox_id AND a.message_id = m.id AND a.filename ILIKE ${p} ESCAPE '\\')"
+            ));
+        }
+    }
+    for pattern in &pred.excluded_filenames {
+        if pattern.is_empty() {
+            where_sql.push_str(
+                " AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.mailbox_id = m.mailbox_id AND a.message_id = m.id AND a.filename IS NOT NULL)",
+            );
+        } else {
+            bind_values.push(Box::new(escape_like_pattern(pattern)));
+            let p = bind_values.len();
+            where_sql.push_str(&format!(
+                " AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.mailbox_id = m.mailbox_id AND a.message_id = m.id AND a.filename ILIKE ${p} ESCAPE '\\')"
+            ));
+        }
+    }
+    if let Some(after) = pred.after_ms {
+        bind_values.push(Box::new(after));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(" AND m.internal_date_ms >= ${p}"));
+    }
+    if let Some(before) = pred.before_ms {
+        bind_values.push(Box::new(before));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(" AND m.internal_date_ms < ${p}"));
+    }
+    if let Some(larger) = pred.larger_than_bytes {
+        bind_values.push(Box::new(larger));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(" AND m.size_estimate::BIGINT > ${p}"));
+    }
+    if let Some(smaller) = pred.smaller_than_bytes {
+        bind_values.push(Box::new(smaller));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(" AND m.size_estimate::BIGINT < ${p}"));
+    }
+    if pred.is_unread {
+        bind_values.push(Box::new(LABEL_UNREAD.to_string()));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM message_labels ml_q WHERE ml_q.mailbox_id = m.mailbox_id AND ml_q.message_id = m.id AND ml_q.label_id = ${p})"
+        ));
+    }
+    if pred.is_read {
+        bind_values.push(Box::new(LABEL_UNREAD.to_string()));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(
+            " AND NOT EXISTS (SELECT 1 FROM message_labels ml_q WHERE ml_q.mailbox_id = m.mailbox_id AND ml_q.message_id = m.id AND ml_q.label_id = ${p})"
+        ));
+    }
+    if pred.is_starred {
+        bind_values.push(Box::new(LABEL_STARRED.to_string()));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM message_labels ml_q WHERE ml_q.mailbox_id = m.mailbox_id AND ml_q.message_id = m.id AND ml_q.label_id = ${p})"
+        ));
+    }
+    if pred.is_important {
+        bind_values.push(Box::new(LABEL_IMPORTANT.to_string()));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM message_labels ml_q WHERE ml_q.mailbox_id = m.mailbox_id AND ml_q.message_id = m.id AND ml_q.label_id = ${p})"
+        ));
+    }
+    if pred.is_draft {
+        bind_values.push(Box::new(LABEL_DRAFT.to_string()));
+        let p = bind_values.len();
+        where_sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM message_labels ml_q WHERE ml_q.mailbox_id = m.mailbox_id AND ml_q.message_id = m.id AND ml_q.label_id = ${p})"
+        ));
+    }
+
+    Ok(())
 }
 
 async fn load_all_messages_filtered(
@@ -3096,23 +3317,19 @@ async fn load_all_messages_filtered(
         || explicit_spam_trash
         || parsed_q.as_ref().is_some_and(|pq| pq.include_spam_trash);
 
-    let needs_raw = parsed_q
-        .as_ref()
-        .is_some_and(crate::search::query_uses_filename);
-    let cols = if needs_raw {
-        MESSAGE_FILENAME_SEARCH_COLUMNS
-    } else {
-        MESSAGE_SUMMARY_COLUMNS
-    };
-    let mut sql = format!("SELECT {cols} FROM messages m WHERE m.mailbox_id = $1");
+    let mut where_sql = String::from("m.mailbox_id = $1");
     let mut bind_values: Vec<Box<dyn ToSql + Sync + Send>> = vec![Box::new(mailbox_id.to_string())];
+
+    if let Some(ref pq) = parsed_q {
+        append_postgres_search_pushdown(client, pq, &mut where_sql, &mut bind_values).await?;
+    }
 
     if !effective_include_spam_trash {
         bind_values.push(Box::new(LABEL_TRASH.to_string()));
         let p1 = bind_values.len();
         bind_values.push(Box::new(LABEL_SPAM.to_string()));
         let p2 = bind_values.len();
-        sql.push_str(&format!(
+        where_sql.push_str(&format!(
             " AND NOT EXISTS (SELECT 1 FROM message_labels ml_ex WHERE ml_ex.mailbox_id = m.mailbox_id AND ml_ex.message_id = m.id AND ml_ex.label_id IN (${p1}, ${p2}))"
         ));
     }
@@ -3120,23 +3337,22 @@ async fn load_all_messages_filtered(
     for resolved in &resolved_labels {
         bind_values.push(Box::new(resolved.clone()));
         let p = bind_values.len();
-        sql.push_str(&format!(
+        where_sql.push_str(&format!(
             " AND EXISTS (SELECT 1 FROM message_labels ml_in WHERE ml_in.mailbox_id = m.mailbox_id AND ml_in.message_id = m.id AND ml_in.label_id = ${p})"
         ));
     }
 
-    sql.push_str(" ORDER BY m.internal_date_ms DESC, m.id DESC");
+    let sql = format!(
+        "SELECT {MESSAGE_SUMMARY_COLUMNS} FROM messages m WHERE {where_sql} \
+         ORDER BY m.internal_date_ms DESC, m.id DESC"
+    );
 
     let param_refs: Vec<&(dyn ToSql + Sync)> = bind_values
         .iter()
         .map(|b| b.as_ref() as &(dyn ToSql + Sync))
         .collect();
     let rows = client.query(&sql, &param_refs).await.map_err(pg_err)?;
-    let mut messages: Vec<StoredMessage> = if needs_raw {
-        rows.iter().map(message_filename_search_from_row).collect()
-    } else {
-        rows.iter().map(message_summary_from_row).collect()
-    };
+    let mut messages: Vec<StoredMessage> = rows.iter().map(message_summary_from_row).collect();
 
     let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
     let mut label_map = load_labels_for_messages(client, mailbox_id, &ids).await?;
@@ -3145,7 +3361,17 @@ async fn load_all_messages_filtered(
     }
 
     if let Some(ref pq) = parsed_q {
-        messages.retain(|m| crate::search::matches_message(pq, m));
+        let att_map = if crate::search::query_uses_filename(pq) {
+            Some(load_attachment_filenames_for_messages(client, mailbox_id, &ids).await?)
+        } else {
+            None
+        };
+        messages.retain(|m| {
+            let names = att_map
+                .as_ref()
+                .map(|map| map.get(&m.id).map(Vec::as_slice).unwrap_or(&[]));
+            crate::search::matches_message_with_attachments(pq, m, names)
+        });
     }
 
     Ok(messages)
@@ -3891,58 +4117,84 @@ impl MailStore for PostgresStore {
             });
         }
 
-        let needs_raw = parsed_q
-            .as_ref()
-            .is_some_and(crate::search::query_uses_filename);
-        let cols = if needs_raw {
-            MESSAGE_FILENAME_SEARCH_COLUMNS
-        } else {
-            MESSAGE_SUMMARY_COLUMNS
-        };
-        let mut sql = format!("SELECT {cols} FROM messages m WHERE m.mailbox_id = $1");
+        let mut where_sql = String::from("m.mailbox_id = $1");
         let mut bind_values: Vec<Box<dyn ToSql + Sync + Send>> = vec![Box::new(mb.to_string())];
+        if let Some(ref pq) = parsed_q {
+            append_postgres_search_pushdown(&conn, pq, &mut where_sql, &mut bind_values).await?;
+        }
         if !effective_include_spam_trash {
             bind_values.push(Box::new(LABEL_TRASH.to_string()));
             let p1 = bind_values.len();
             bind_values.push(Box::new(LABEL_SPAM.to_string()));
             let p2 = bind_values.len();
-            sql.push_str(&format!(
+            where_sql.push_str(&format!(
                 " AND NOT EXISTS (SELECT 1 FROM message_labels ml_ex WHERE ml_ex.mailbox_id = m.mailbox_id AND ml_ex.message_id = m.id AND ml_ex.label_id IN (${p1}, ${p2}))"
             ));
         }
-        sql.push_str(" ORDER BY m.internal_date_ms DESC, m.id DESC");
+        let sql = format!(
+            "SELECT {MESSAGE_SUMMARY_COLUMNS} FROM messages m WHERE {where_sql} \
+             ORDER BY m.internal_date_ms DESC, m.id DESC"
+        );
         let param_refs: Vec<&(dyn ToSql + Sync)> = bind_values
             .iter()
             .map(|b| b.as_ref() as &(dyn ToSql + Sync))
             .collect();
         let rows = conn.query(&sql, &param_refs).await.map_err(pg_err)?;
-        let mut visible_msgs: Vec<StoredMessage> = if needs_raw {
-            rows.iter().map(message_filename_search_from_row).collect()
-        } else {
-            rows.iter().map(message_summary_from_row).collect()
-        };
-        let ids: Vec<String> = visible_msgs.iter().map(|m| m.id.clone()).collect();
-        let mut label_map = load_labels_for_messages(&conn, mb, &ids).await?;
-        for m in &mut visible_msgs {
+        let mut candidate_msgs: Vec<StoredMessage> =
+            rows.iter().map(message_summary_from_row).collect();
+        let cand_ids: Vec<String> = candidate_msgs.iter().map(|m| m.id.clone()).collect();
+        let mut label_map = load_labels_for_messages(&conn, mb, &cand_ids).await?;
+        for m in &mut candidate_msgs {
             m.label_ids = label_map.remove(&m.id).unwrap_or_default();
         }
 
-        let mut by_thread: BTreeMap<String, Vec<StoredMessage>> = BTreeMap::new();
-        for msg in visible_msgs {
-            by_thread
-                .entry(msg.thread_id.clone())
-                .or_default()
-                .push(msg);
+        let att_map = if parsed_q
+            .as_ref()
+            .is_some_and(crate::search::query_uses_filename)
+        {
+            Some(load_attachment_filenames_for_messages(&conn, mb, &cand_ids).await?)
+        } else {
+            None
+        };
+
+        let mut matched_thread_set = HashSet::new();
+        let mut matched_thread_ids = Vec::new();
+        for msg in &candidate_msgs {
+            if matched_thread_set.contains(&msg.thread_id) {
+                continue;
+            }
+            let matched = match parsed_q {
+                Some(ref pq) => {
+                    let names = att_map
+                        .as_ref()
+                        .map(|map| map.get(&msg.id).map(Vec::as_slice).unwrap_or(&[]));
+                    crate::search::matches_message_with_attachments(pq, msg, names)
+                }
+                None => true,
+            };
+            if matched && matched_thread_set.insert(msg.thread_id.clone()) {
+                matched_thread_ids.push(msg.thread_id.clone());
+            }
         }
 
-        let mut matching_threads: Vec<(i64, StoredThreadDetail)> = Vec::new();
-        for (tid, mut msgs) in by_thread {
-            msgs.sort_by(|a, b| {
-                a.internal_date_ms
-                    .cmp(&b.internal_date_ms)
-                    .then_with(|| a.id.cmp(&b.id))
+        if matched_thread_ids.is_empty() {
+            return Ok(ThreadListPage {
+                threads: Vec::new(),
+                next_page_token: None,
+                result_size_estimate: 0,
             });
+        }
 
+        let by_thread = load_messages_for_threads_summary(
+            &conn,
+            mb,
+            &matched_thread_ids,
+            effective_include_spam_trash,
+        )
+        .await?;
+
+        let mut matching_threads: Vec<(i64, StoredThreadDetail)> = Vec::new();
+        for (tid, msgs) in by_thread {
             if !required_labels.is_empty() {
                 let thread_labels: HashSet<&String> =
                     msgs.iter().flat_map(|m| m.label_ids.iter()).collect();
@@ -3952,11 +4204,6 @@ impl MailStore for PostgresStore {
                 {
                     continue;
                 }
-            }
-            if let Some(ref pq) = parsed_q
-                && !msgs.iter().any(|m| crate::search::matches_message(pq, m))
-            {
-                continue;
             }
 
             let max_ts = msgs.iter().map(|m| m.internal_date_ms).max().unwrap_or(0);
@@ -3994,6 +4241,17 @@ impl MailStore for PostgresStore {
     async fn get_thread(&self, thread_id: &str) -> AppResult<Option<StoredThreadDetail>> {
         let conn = self.ready_conn().await?;
         load_thread_detail_client(&conn, &self.mailbox_id, thread_id).await
+    }
+
+    async fn get_threads_metadata(
+        &self,
+        thread_ids: &[String],
+    ) -> AppResult<HashMap<String, Vec<StoredMessage>>> {
+        if thread_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.ready_conn().await?;
+        load_messages_for_threads_metadata(&conn, &self.mailbox_id, thread_ids).await
     }
 
     async fn modify_thread_labels(
@@ -4101,23 +4359,28 @@ impl MailStore for PostgresStore {
                 "SELECT
                     l.id, l.name, l.label_type, l.message_list_visibility, l.label_list_visibility,
                     l.color_text, l.color_background, l.uid_validity, l.uid_next, l.upstream_label_id,
-                    (SELECT COUNT(*) FROM message_labels ml
-                     WHERE ml.mailbox_id = l.mailbox_id AND ml.label_id = l.id) AS messages_total,
-                    (SELECT COUNT(*) FROM message_labels ml
-                     INNER JOIN message_labels mu
-                        ON mu.mailbox_id = ml.mailbox_id AND mu.message_id = ml.message_id AND mu.label_id = $2
-                     WHERE ml.mailbox_id = l.mailbox_id AND ml.label_id = l.id) AS messages_unread,
-                    (SELECT COUNT(DISTINCT m.thread_id) FROM message_labels ml
-                     INNER JOIN messages m
-                        ON m.mailbox_id = ml.mailbox_id AND m.id = ml.message_id
-                     WHERE ml.mailbox_id = l.mailbox_id AND ml.label_id = l.id) AS threads_total,
-                    (SELECT COUNT(DISTINCT m.thread_id) FROM message_labels ml
-                     INNER JOIN messages m
-                        ON m.mailbox_id = ml.mailbox_id AND m.id = ml.message_id
-                     INNER JOIN message_labels mu
-                        ON mu.mailbox_id = ml.mailbox_id AND mu.message_id = ml.message_id AND mu.label_id = $2
-                     WHERE ml.mailbox_id = l.mailbox_id AND ml.label_id = l.id) AS threads_unread
+                    COALESCE(c.messages_total, 0)::BIGINT AS messages_total,
+                    COALESCE(c.messages_unread, 0)::BIGINT AS messages_unread,
+                    COALESCE(c.threads_total, 0)::BIGINT AS threads_total,
+                    COALESCE(c.threads_unread, 0)::BIGINT AS threads_unread
                  FROM labels l
+                 LEFT JOIN (
+                    SELECT
+                        ml.label_id,
+                        COUNT(*) AS messages_total,
+                        COUNT(mu.message_id) AS messages_unread,
+                        COUNT(DISTINCT m.thread_id) AS threads_total,
+                        COUNT(DISTINCT CASE WHEN mu.message_id IS NOT NULL THEN m.thread_id END) AS threads_unread
+                    FROM message_labels ml
+                    INNER JOIN messages m
+                        ON m.mailbox_id = ml.mailbox_id AND m.id = ml.message_id
+                    LEFT JOIN message_labels mu
+                        ON mu.mailbox_id = ml.mailbox_id
+                       AND mu.message_id = ml.message_id
+                       AND mu.label_id = $2
+                    WHERE ml.mailbox_id = $1
+                    GROUP BY ml.label_id
+                 ) c ON c.label_id = l.id
                  WHERE l.mailbox_id = $1
                  ORDER BY CASE WHEN l.label_type = 'system' THEN 0 ELSE 1 END, l.name ASC",
                 &[&mb, &LABEL_UNREAD],
@@ -4585,16 +4848,11 @@ impl MailStore for PostgresStore {
             });
         }
 
-        let needs_raw = parsed_q
-            .as_ref()
-            .is_some_and(crate::search::query_uses_filename);
-        let cols = if needs_raw {
-            MESSAGE_FILENAME_SEARCH_COLUMNS
-        } else {
-            MESSAGE_SUMMARY_COLUMNS
-        };
+        if let Some(ref pq) = parsed_q {
+            append_postgres_search_pushdown(&conn, pq, &mut where_sql, &mut bind_values).await?;
+        }
         let sql = format!(
-            "SELECT d.id AS draft_id, d.updated_at_ms, {cols} \
+            "SELECT d.id AS draft_id, d.updated_at_ms, {MESSAGE_SUMMARY_COLUMNS} \
              FROM drafts d \
              INNER JOIN messages m ON m.mailbox_id = d.mailbox_id AND m.id = d.message_id \
              WHERE {where_sql} \
@@ -4609,11 +4867,7 @@ impl MailStore for PostgresStore {
         let raw: Vec<(String, i64, StoredMessage)> = rows
             .iter()
             .map(|r| {
-                let msg = if needs_raw {
-                    message_filename_search_from_row(r)
-                } else {
-                    message_summary_from_row(r)
-                };
+                let msg = message_summary_from_row(r);
                 (
                     r.get::<_, String>("draft_id"),
                     r.get::<_, i64>("updated_at_ms"),
@@ -4624,14 +4878,25 @@ impl MailStore for PostgresStore {
 
         let msg_ids: Vec<String> = raw.iter().map(|(_, _, m)| m.id.clone()).collect();
         let mut label_map = load_labels_for_messages(&conn, mb, &msg_ids).await?;
+        let att_map = if parsed_q
+            .as_ref()
+            .is_some_and(crate::search::query_uses_filename)
+        {
+            Some(load_attachment_filenames_for_messages(&conn, mb, &msg_ids).await?)
+        } else {
+            None
+        };
 
         let mut drafts = Vec::new();
         for (draft_id, updated_ms, mut msg) in raw {
             msg.label_ids = label_map.remove(&msg.id).unwrap_or_default();
-            if let Some(ref pq) = parsed_q
-                && !crate::search::matches_message(pq, &msg)
-            {
-                continue;
+            if let Some(ref pq) = parsed_q {
+                let names = att_map
+                    .as_ref()
+                    .map(|map| map.get(&msg.id).map(Vec::as_slice).unwrap_or(&[]));
+                if !crate::search::matches_message_with_attachments(pq, &msg, names) {
+                    continue;
+                }
             }
             drafts.push(StoredDraft {
                 id: draft_id,
@@ -4989,6 +5254,9 @@ impl MailStore for PostgresStore {
             ));
         }
 
+        let mut ctes: Vec<String> = vec![format!(
+            "visible_msgs AS (SELECT m.id, m.thread_id, m.internal_date_ms FROM messages m WHERE {visible_where})"
+        )];
         let mut from_sql = String::from("FROM visible_msgs vm");
         let mut thread_where: Vec<String> = Vec::new();
 
@@ -5020,14 +5288,21 @@ impl MailStore for PostgresStore {
             if has_tsquery {
                 bind_values.push(Box::new(raw_q.to_string()));
                 let p_q = bind_values.len();
-                thread_where.push(format!(
-                    "EXISTS (SELECT 1 FROM messages mq WHERE mq.mailbox_id = $1 AND mq.thread_id = vm.thread_id AND mq.search_tsv @@ plainto_tsquery('english', ${p_q}))"
+                ctes.push(format!(
+                    "fts_threads AS MATERIALIZED (\
+                     SELECT DISTINCT mq.thread_id \
+                     FROM messages mq \
+                     WHERE mq.mailbox_id = $1 AND mq.search_tsv @@ plainto_tsquery('english', ${p_q}))"
                 ));
+                from_sql.push_str(" INNER JOIN fts_threads ft ON ft.thread_id = vm.thread_id");
             } else {
                 bind_values.push(Box::new(escape_like_pattern(raw_q)));
                 let p_like = bind_values.len();
-                thread_where.push(format!(
-                    "EXISTS (SELECT 1 FROM messages mq WHERE mq.mailbox_id = $1 AND mq.thread_id = vm.thread_id AND (\
+                ctes.push(format!(
+                    "q_threads AS MATERIALIZED (\
+                     SELECT DISTINCT mq.thread_id \
+                     FROM messages mq \
+                     WHERE mq.mailbox_id = $1 AND (\
                         mq.subject ILIKE ${p_like} ESCAPE '\\' \
                         OR mq.from_addr ILIKE ${p_like} ESCAPE '\\' \
                         OR mq.to_addrs_json ILIKE ${p_like} ESCAPE '\\' \
@@ -5036,6 +5311,7 @@ impl MailStore for PostgresStore {
                         OR mq.snippet ILIKE ${p_like} ESCAPE '\\'\
                     ))"
                 ));
+                from_sql.push_str(" INNER JOIN q_threads qt ON qt.thread_id = vm.thread_id");
             }
         }
 
@@ -5075,12 +5351,13 @@ impl MailStore for PostgresStore {
             format!(" WHERE {}", thread_where.join(" AND "))
         };
         let sql = format!(
-            "WITH visible_msgs AS (SELECT m.id, m.thread_id, m.internal_date_ms FROM messages m WHERE {visible_where}) \
+            "WITH {} \
              SELECT vm.thread_id, MAX(vm.internal_date_ms) AS max_ts \
              {from_sql}{where_sql} \
              GROUP BY vm.thread_id{having_sql} \
              ORDER BY max_ts DESC, vm.thread_id DESC \
-             LIMIT ${p_lim}"
+             LIMIT ${p_lim}",
+            ctes.join(", ")
         );
         let param_refs: Vec<&(dyn ToSql + Sync)> = bind_values
             .iter()
@@ -5157,6 +5434,26 @@ impl MailStore for PostgresStore {
     async fn get_thread_annotation(&self, thread_id: &str) -> AppResult<Option<ThreadAnnotation>> {
         let conn = self.ready_conn().await?;
         load_thread_annotation_client(&conn, &self.mailbox_id, thread_id, false).await
+    }
+
+    async fn get_thread_annotations(
+        &self,
+        thread_ids: &[String],
+    ) -> AppResult<HashMap<String, ThreadAnnotation>> {
+        if thread_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut seen = HashSet::new();
+        let unique: Vec<String> = thread_ids
+            .iter()
+            .filter(|tid| !tid.is_empty() && seen.insert(tid.as_str()))
+            .cloned()
+            .collect();
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.ready_conn().await?;
+        load_thread_annotations_for_ids(&conn, &self.mailbox_id, &unique).await
     }
 
     async fn upsert_thread_annotation(
@@ -7061,6 +7358,43 @@ impl MailStore for PostgresStore {
             .await
             .map_err(pg_err)?;
         Ok(row.as_ref().map(contact_from_row))
+    }
+
+    async fn get_contacts_by_emails(
+        &self,
+        emails: &[String],
+    ) -> AppResult<HashMap<String, ContactRecord>> {
+        if emails.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut seen = HashSet::new();
+        let unique: Vec<String> = emails
+            .iter()
+            .map(|raw| normalize_contact_email(raw))
+            .filter(|norm| !norm.is_empty() && seen.insert(norm.clone()))
+            .collect();
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.ready_conn().await?;
+        let mb = self.mailbox_id.as_str();
+        let rows = conn
+            .query(
+                "SELECT email, display_name, domain, sent_count, received_count,
+                        replied_by_me_count, first_seen_at_ms, last_seen_at_ms,
+                        last_replied_at_ms, is_vip, vip_override, notes
+                 FROM contacts
+                 WHERE mailbox_id = $1 AND email = ANY($2)",
+                &[&mb, &unique],
+            )
+            .await
+            .map_err(pg_err)?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in &rows {
+            let rec = contact_from_row(row);
+            out.insert(rec.email.clone(), rec);
+        }
+        Ok(out)
     }
 
     async fn list_contacts(&self, query: &ContactQuery) -> AppResult<Vec<ContactRecord>> {
