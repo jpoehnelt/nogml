@@ -1372,10 +1372,26 @@ impl MailStore for MemoryStore {
                 {
                     return false;
                 }
-                if let Some(ref pq) = parsed_q
-                    && !crate::search::matches_message(pq, m)
-                {
-                    return false;
+                if let Some(ref pq) = parsed_q {
+                    let att_names: Option<Vec<String>> = if crate::search::query_uses_filename(pq) {
+                        Some(
+                            state
+                                .attachments
+                                .get(&m.id)
+                                .map(|atts| {
+                                    atts.iter()
+                                        .filter_map(|a| a.filename.clone())
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        None
+                    };
+                    if !crate::search::matches_message_with_attachments(pq, m, att_names.as_deref())
+                    {
+                        return false;
+                    }
                 }
                 true
             })
@@ -1579,10 +1595,29 @@ impl MailStore for MemoryStore {
                     continue;
                 }
             }
-            if let Some(ref pq) = parsed_q
-                && !msgs.iter().any(|m| crate::search::matches_message(pq, m))
-            {
-                continue;
+            if let Some(ref pq) = parsed_q {
+                let uses_filename = crate::search::query_uses_filename(pq);
+                let matched_any = msgs.iter().any(|m| {
+                    let att_names: Option<Vec<String>> = if uses_filename {
+                        Some(
+                            state
+                                .attachments
+                                .get(&m.id)
+                                .map(|atts| {
+                                    atts.iter()
+                                        .filter_map(|a| a.filename.clone())
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        None
+                    };
+                    crate::search::matches_message_with_attachments(pq, m, att_names.as_deref())
+                });
+                if !matched_any {
+                    continue;
+                }
             }
             let max_ts = msgs.iter().map(|m| m.internal_date_ms).max().unwrap_or(0);
             let snippet = msgs.last().map(|m| m.snippet.clone()).unwrap_or_default();
@@ -1622,6 +1657,45 @@ impl MailStore for MemoryStore {
     async fn get_thread(&self, thread_id: &str) -> AppResult<Option<StoredThreadDetail>> {
         let state = self.read_state()?;
         Ok(state.get_thread_detail_inner(thread_id))
+    }
+
+    async fn get_threads_metadata(
+        &self,
+        thread_ids: &[String],
+    ) -> AppResult<HashMap<String, Vec<StoredMessage>>> {
+        if thread_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let wanted: HashSet<&str> = thread_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.is_empty())
+            .collect();
+        if wanted.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let state = self.read_state()?;
+        let mut by_thread: HashMap<String, Vec<StoredMessage>> = HashMap::new();
+        for msg in state.messages.values() {
+            if wanted.contains(msg.thread_id.as_str()) {
+                let mut meta = msg.clone();
+                meta.raw_rfc2822.clear();
+                meta.html_body = None;
+                meta.text_body.clear();
+                by_thread
+                    .entry(msg.thread_id.clone())
+                    .or_default()
+                    .push(meta);
+            }
+        }
+        for msgs in by_thread.values_mut() {
+            msgs.sort_by(|a, b| {
+                a.internal_date_ms
+                    .cmp(&b.internal_date_ms)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        Ok(by_thread)
     }
 
     async fn modify_thread_labels(
@@ -2005,10 +2079,25 @@ impl MailStore for MemoryStore {
             {
                 continue;
             }
-            if let Some(ref pq) = parsed_q
-                && !crate::search::matches_message(pq, msg)
-            {
-                continue;
+            if let Some(ref pq) = parsed_q {
+                let att_names: Option<Vec<String>> = if crate::search::query_uses_filename(pq) {
+                    Some(
+                        state
+                            .attachments
+                            .get(&msg.id)
+                            .map(|atts| {
+                                atts.iter()
+                                    .filter_map(|a| a.filename.clone())
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default(),
+                    )
+                } else {
+                    None
+                };
+                if !crate::search::matches_message_with_attachments(pq, msg, att_names.as_deref()) {
+                    continue;
+                }
             }
             drafts.push(StoredDraft {
                 id: d.id.clone(),
@@ -2381,6 +2470,26 @@ impl MailStore for MemoryStore {
     async fn get_thread_annotation(&self, thread_id: &str) -> AppResult<Option<ThreadAnnotation>> {
         let state = self.read_state()?;
         Ok(state.thread_annotations.get(thread_id).cloned())
+    }
+
+    async fn get_thread_annotations(
+        &self,
+        thread_ids: &[String],
+    ) -> AppResult<HashMap<String, ThreadAnnotation>> {
+        if thread_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let state = self.read_state()?;
+        let mut out = HashMap::new();
+        for tid in thread_ids {
+            if tid.is_empty() || out.contains_key(tid) {
+                continue;
+            }
+            if let Some(ann) = state.thread_annotations.get(tid) {
+                out.insert(tid.clone(), ann.clone());
+            }
+        }
+        Ok(out)
     }
 
     async fn upsert_thread_annotation(
@@ -3506,6 +3615,27 @@ impl MailStore for MemoryStore {
         }
         let state = self.read_state()?;
         Ok(state.contacts.get(&normalized).cloned())
+    }
+
+    async fn get_contacts_by_emails(
+        &self,
+        emails: &[String],
+    ) -> AppResult<HashMap<String, ContactRecord>> {
+        if emails.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let state = self.read_state()?;
+        let mut out = HashMap::new();
+        for raw in emails {
+            let norm = normalize_contact_email(raw);
+            if norm.is_empty() || out.contains_key(&norm) {
+                continue;
+            }
+            if let Some(rec) = state.contacts.get(&norm) {
+                out.insert(norm, rec.clone());
+            }
+        }
+        Ok(out)
     }
 
     async fn list_contacts(&self, query: &ContactQuery) -> AppResult<Vec<ContactRecord>> {

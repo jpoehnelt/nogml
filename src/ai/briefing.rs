@@ -152,11 +152,11 @@ pub async fn build_briefing(
         .min(MAX_FOLLOWUP_DAYS);
     let self_email = state.store.mailbox_id().trim().to_ascii_lowercase();
 
-    // Counts from label totals (INBOX thread totals).
-    let labels = state.store.list_labels().await?;
-    let (inbox_total, unread_total) = labels
-        .iter()
-        .find(|l| l.id == LABEL_INBOX)
+    // Counts from INBOX label totals (single targeted lookup instead of scanning all labels).
+    let (inbox_total, unread_total) = state
+        .store
+        .get_label(LABEL_INBOX)
+        .await?
         .map(|l| {
             (
                 l.threads_total.max(0) as usize,
@@ -199,11 +199,14 @@ pub async fn build_briefing(
         })
         .collect();
 
-    // Snoozes that are due or wake within the next 24 hours.
-    let snoozed_count = state.store.list_snoozed_threads(None).await?.len();
+    // Snoozes that are due or wake within the next 24 hours (single store read).
+    let all_snoozed = state.store.list_snoozed_threads(None).await?;
+    let snoozed_count = all_snoozed.len();
     let horizon_ms = (now + Duration::hours(UPCOMING_SNOOZE_HOURS)).timestamp_millis();
-    let mut due_snoozes = state.store.list_snoozed_threads(Some(horizon_ms)).await?;
-    due_snoozes.retain(|s| s.snooze_until_ms <= horizon_ms);
+    let mut due_snoozes: Vec<SnoozedThread> = all_snoozed
+        .into_iter()
+        .filter(|s| s.snooze_until_ms <= horizon_ms)
+        .collect();
     due_snoozes.truncate(limit);
 
     let guard = state.config.untrusted_content_guard;
@@ -271,45 +274,51 @@ async fn vip_unread_threads(
                 ..Default::default()
             })
             .await?;
+        let mut page_candidates: Vec<ThreadSummary> = Vec::new();
         for thread in page.threads {
             scanned += 1;
             if since.is_some_and(|s| thread.last_message_at < s) {
                 continue;
             }
-            // Cheap pre-filter on participants before loading the thread.
+            // Cheap pre-filter on participants before loading thread metadata.
             let may_match = thread
                 .participants
                 .iter()
                 .any(|p| vips.contains(&p.email.trim().to_ascii_lowercase()));
-            if !may_match {
-                continue;
+            if may_match {
+                page_candidates.push(thread);
             }
-            let Some(detail) = state.store.get_thread(&thread.id).await? else {
-                continue;
-            };
-            let latest_sender = detail
-                .messages
-                .iter()
-                .filter(|m| !m.label_ids.iter().any(|l| l == LABEL_DRAFT))
-                .filter(|m| {
-                    !m.label_ids.iter().any(|l| l == LABEL_SENT)
-                        && !parse_simple_email_address(&m.from_addr)
+        }
+        if !page_candidates.is_empty() {
+            let candidate_ids: Vec<String> = page_candidates.iter().map(|t| t.id.clone()).collect();
+            let mut metadata_map = state.store.get_threads_metadata(&candidate_ids).await?;
+            for thread in page_candidates {
+                let Some(messages) = metadata_map.remove(&thread.id) else {
+                    continue;
+                };
+                let latest_sender = messages
+                    .iter()
+                    .filter(|m| !m.label_ids.iter().any(|l| l == LABEL_DRAFT))
+                    .filter(|m| {
+                        !m.label_ids.iter().any(|l| l == LABEL_SENT)
+                            && !parse_simple_email_address(&m.from_addr)
+                                .email
+                                .eq_ignore_ascii_case(self_email)
+                    })
+                    .max_by(|a, b| {
+                        a.internal_date_ms
+                            .cmp(&b.internal_date_ms)
+                            .then_with(|| a.id.cmp(&b.id))
+                    })
+                    .map(|m| {
+                        parse_simple_email_address(&m.from_addr)
                             .email
-                            .eq_ignore_ascii_case(self_email)
-                })
-                .max_by(|a, b| {
-                    a.internal_date_ms
-                        .cmp(&b.internal_date_ms)
-                        .then_with(|| a.id.cmp(&b.id))
-                })
-                .map(|m| {
-                    parse_simple_email_address(&m.from_addr)
-                        .email
-                        .trim()
-                        .to_ascii_lowercase()
-                });
-            if latest_sender.is_some_and(|s| vips.contains(&s)) {
-                matched.push(thread);
+                            .trim()
+                            .to_ascii_lowercase()
+                    });
+                if latest_sender.is_some_and(|s| vips.contains(&s)) {
+                    matched.push(thread);
+                }
             }
         }
         if !page.has_more || page.next_cursor.is_none() || scanned >= MAX_VIP_SCAN_THREADS {
@@ -376,26 +385,38 @@ async fn follow_up_candidates(
         *entry = (*entry).max(msg.internal_date_ms);
     }
 
-    let mut out = Vec::new();
-    for (thread_id, newest_ms) in newest_sent {
-        if ms_to_datetime(newest_ms) > cutoff {
-            continue;
-        }
-        let Some(detail) = state.store.get_thread(&thread_id).await? else {
+    let candidate_ids: Vec<String> = newest_sent
+        .into_iter()
+        .filter(|(_, newest_ms)| ms_to_datetime(*newest_ms) <= cutoff)
+        .map(|(thread_id, _)| thread_id)
+        .collect();
+    if candidate_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut metadata_map = state.store.get_threads_metadata(&candidate_ids).await?;
+    let mut eligible: Vec<(
+        String,
+        Vec<crate::storage::StoredMessage>,
+        usize,
+        DateTime<Utc>,
+    )> = Vec::new();
+    for thread_id in candidate_ids {
+        let Some(messages) = metadata_map.remove(&thread_id) else {
             continue;
         };
-        if detail.messages.iter().any(|m| {
+        if messages.iter().any(|m| {
             m.label_ids
                 .iter()
                 .any(|l| l == LABEL_TRASH || l == LABEL_SPAM)
         }) {
             continue;
         }
-        let Some(last) = detail
-            .messages
+        let Some((last_idx, last)) = messages
             .iter()
-            .filter(|m| !m.label_ids.iter().any(|l| l == LABEL_DRAFT))
-            .max_by(|a, b| {
+            .enumerate()
+            .filter(|(_, m)| !m.label_ids.iter().any(|l| l == LABEL_DRAFT))
+            .max_by(|(_, a), (_, b)| {
                 a.internal_date_ms
                     .cmp(&b.internal_date_ms)
                     .then_with(|| a.id.cmp(&b.id))
@@ -410,14 +431,26 @@ async fn follow_up_candidates(
         if last_sent_at > cutoff {
             continue;
         }
-        if let Some(annotation) = state.store.get_thread_annotation(&thread_id).await?
+        eligible.push((thread_id, messages, last_idx, last_sent_at));
+    }
+
+    if eligible.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let eligible_ids: Vec<String> = eligible.iter().map(|(tid, _, _, _)| tid.clone()).collect();
+    let annotations = state.store.get_thread_annotations(&eligible_ids).await?;
+
+    let guard = state.config.untrusted_content_guard;
+    let mut out = Vec::new();
+    for (thread_id, messages, last_idx, last_sent_at) in eligible {
+        if let Some(annotation) = annotations.get(&thread_id)
             && annotation.waiting_on == Some(WaitingOn::None)
         {
             continue;
         }
-        let guard = state.config.untrusted_content_guard;
-        let subject = detail
-            .messages
+        let last = &messages[last_idx];
+        let subject = messages
             .iter()
             .find(|m| !m.subject.is_empty())
             .map(|m| m.subject.clone())

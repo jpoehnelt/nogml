@@ -1504,6 +1504,37 @@ pub trait MailStore: Send + Sync {
     // --- Threads ---
     async fn list_threads(&self, query: &MessageListQuery) -> AppResult<ThreadListPage>;
     async fn get_thread(&self, thread_id: &str) -> AppResult<Option<StoredThreadDetail>>;
+    /// Batch-load lightweight message metadata for `thread_ids` (sorted ascending by
+    /// `(internal_date_ms, id)` per thread) without reading `raw_rfc2822`, `html_body`,
+    /// or `text_body` payloads. Includes all messages in each thread (including Trash,
+    /// Spam, and Drafts) so callers such as briefing follow-up and VIP detection can
+    /// inspect full thread state without N+1 `get_thread` BLOB loads.
+    async fn get_threads_metadata(
+        &self,
+        thread_ids: &[String],
+    ) -> AppResult<HashMap<String, Vec<StoredMessage>>> {
+        let mut out = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        for tid in thread_ids {
+            if tid.is_empty() || !seen.insert(tid.as_str()) {
+                continue;
+            }
+            if let Some(detail) = self.get_thread(tid).await? {
+                let msgs = detail
+                    .messages
+                    .into_iter()
+                    .map(|mut m| {
+                        m.raw_rfc2822.clear();
+                        m.html_body = None;
+                        m.text_body.clear();
+                        m
+                    })
+                    .collect();
+                out.insert(tid.clone(), msgs);
+            }
+        }
+        Ok(out)
+    }
     async fn modify_thread_labels(
         &self,
         thread_id: &str,
@@ -1545,6 +1576,23 @@ pub trait MailStore: Send + Sync {
 
     // --- Thread Annotations ---
     async fn get_thread_annotation(&self, thread_id: &str) -> AppResult<Option<ThreadAnnotation>>;
+    /// Batch-load thread annotations for `thread_ids`, keyed by `thread_id`.
+    async fn get_thread_annotations(
+        &self,
+        thread_ids: &[String],
+    ) -> AppResult<HashMap<String, ThreadAnnotation>> {
+        let mut out = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        for tid in thread_ids {
+            if tid.is_empty() || !seen.insert(tid.as_str()) {
+                continue;
+            }
+            if let Some(ann) = self.get_thread_annotation(tid).await? {
+                out.insert(tid.clone(), ann);
+            }
+        }
+        Ok(out)
+    }
     async fn upsert_thread_annotation(
         &self,
         thread_id: &str,
@@ -1845,6 +1893,24 @@ pub trait MailStore: Send + Sync {
         interaction: &ContactInteraction,
     ) -> AppResult<ContactRecord>;
     async fn get_contact(&self, email: &str) -> AppResult<Option<ContactRecord>>;
+    /// Batch-load contacts for `emails`, keyed by normalized lowercase email address.
+    async fn get_contacts_by_emails(
+        &self,
+        emails: &[String],
+    ) -> AppResult<HashMap<String, ContactRecord>> {
+        let mut out = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        for raw in emails {
+            let norm = normalize_contact_email(raw);
+            if norm.is_empty() || !seen.insert(norm.clone()) {
+                continue;
+            }
+            if let Some(rec) = self.get_contact(&norm).await? {
+                out.insert(norm, rec);
+            }
+        }
+        Ok(out)
+    }
     async fn list_contacts(&self, query: &ContactQuery) -> AppResult<Vec<ContactRecord>>;
     async fn patch_contact(&self, email: &str, patch: &ContactPatch) -> AppResult<ContactRecord>;
 

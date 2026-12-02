@@ -2887,6 +2887,10 @@ async fn run_mail_store_contract_suite(base_store: Arc<dyn MailStore>, prefix: &
         base_store.for_mailbox(&format!("{prefix}-parity-{suffix}@contract.test")),
     )
     .await;
+    contract_issue_96_query_pushdown_and_batched_reads(
+        base_store.for_mailbox(&format!("{prefix}-perf96-{suffix}@contract.test")),
+    )
+    .await;
     contract_multi_mailbox_isolation(base_store, &mb_alice, &mb_bob).await;
 }
 
@@ -3524,6 +3528,356 @@ async fn contract_storage_perf_and_parity(store: Arc<dyn MailStore>) {
             .unwrap()
             .is_some()
     );
+}
+
+/// Regression contract suite for Issue #96:
+/// - `get_contacts_by_emails`, `get_thread_annotations`, and BLOB-free `get_threads_metadata`
+/// - single-pass `list_labels` counts matching `get_label`
+/// - SQL pushdown for `list_messages` and `list_threads` with `q=` (`filename:`, `from:`,
+///   `has:attachment`, free-text, `-negation`, `OR`) without loading `raw_rfc2822` BLOBs.
+async fn contract_issue_96_query_pushdown_and_batched_reads(store: Arc<dyn MailStore>) {
+    let is_sql = matches!(store.backend_name(), "sqlite" | "postgres");
+
+    // 1. Seed contacts and verify batched `get_contacts_by_emails`
+    store
+        .record_contact_interaction(&ContactInteraction {
+            email: "alice@acme.test".to_string(),
+            display_name: Some("Alice Boss".to_string()),
+            direction: ContactDirection::Received,
+            timestamp_ms: 1_700_200_001_000,
+            is_reply: false,
+        })
+        .await
+        .unwrap();
+    store
+        .record_contact_interaction(&ContactInteraction {
+            email: "bob@partner.test".to_string(),
+            display_name: Some("Bob Partner".to_string()),
+            direction: ContactDirection::Sent,
+            timestamp_ms: 1_700_200_002_000,
+            is_reply: true,
+        })
+        .await
+        .unwrap();
+
+    assert!(store.get_contacts_by_emails(&[]).await.unwrap().is_empty());
+    let batched_contacts = store
+        .get_contacts_by_emails(&[
+            "  ALICE@ACME.TEST ".to_string(),
+            "alice@acme.test".to_string(),
+            "bob@partner.test".to_string(),
+            "missing@nowhere.test".to_string(),
+            "".to_string(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(batched_contacts.len(), 2);
+    assert_eq!(
+        batched_contacts["alice@acme.test"].display_name.as_deref(),
+        Some("Alice Boss")
+    );
+    assert_eq!(
+        batched_contacts["bob@partner.test"].display_name.as_deref(),
+        Some("Bob Partner")
+    );
+
+    // 2. Seed messages/threads with attachments, labels, and raw/HTML bodies
+    let work_lbl = store
+        .create_label(NewLabelInput {
+            name: "Finance/Q4".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let empty_lbl = store
+        .create_label(NewLabelInput {
+            name: "Finance/Empty".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Thread 1, msg 1: has Work label, read, no attachment, large raw/HTML payloads
+    let mut t1_m1_in = sample_message(
+        "Quarterly Planning",
+        "Alice <alice@acme.test>",
+        "Initial planning notes for the upcoming review.",
+        1_700_200_010_000,
+    );
+    t1_m1_in.to_addrs = vec!["owner@contract.test".to_string()];
+    t1_m1_in.label_ids = vec![LABEL_INBOX.to_string(), work_lbl.id.clone()];
+    t1_m1_in.html_body = Some("<p>Large HTML body 1</p>".to_string());
+    t1_m1_in.raw_rfc2822 =
+        b"From: alice@acme.test\r\nSubject: Quarterly Planning\r\n\r\nInitial planning notes"
+            .to_vec();
+    let t1_m1 = store.insert_message(t1_m1_in).await.unwrap();
+
+    // Thread 1, msg 2: unread, has PDF attachment, matches free-text "budget"
+    let mut t1_m2_in = sample_message(
+        "Re: Quarterly Planning",
+        "Bob <bob@partner.test>",
+        "Attached the Q4 budget forecast spreadsheet.",
+        1_700_200_020_000,
+    );
+    t1_m2_in.thread_id = Some(t1_m1.thread_id.clone());
+    t1_m2_in.to_addrs = vec!["alice@acme.test".to_string()];
+    t1_m2_in.label_ids = vec![LABEL_INBOX.to_string(), LABEL_UNREAD.to_string()];
+    t1_m2_in.html_body = Some("<p>Large HTML body 2</p>".to_string());
+    t1_m2_in.raw_rfc2822 = b"From: bob@partner.test\r\nSubject: Re: Quarterly Planning\r\n\r\nAttached the Q4 budget forecast".to_vec();
+    t1_m2_in.attachments = vec![NewAttachmentInput {
+        part_id: "1.2".to_string(),
+        filename: Some("Q4_Budget_Report.pdf".to_string()),
+        content_type: "application/pdf".to_string(),
+        content_id: None,
+        data: b"%PDF-1.4 budget".to_vec(),
+    }];
+    let t1_m2 = store.insert_message(t1_m2_in).await.unwrap();
+
+    // Thread 2: CSV attachment from Carol, unread
+    let mut t2_in = sample_message(
+        "Invoice Export",
+        "Carol <carol@vendor.test>",
+        "Monthly invoice totals attached.",
+        1_700_200_030_000,
+    );
+    t2_in.to_addrs = vec!["finance@contract.test".to_string()];
+    t2_in.label_ids = vec![
+        LABEL_INBOX.to_string(),
+        LABEL_UNREAD.to_string(),
+        LABEL_STARRED.to_string(),
+    ];
+    t2_in.attachments = vec![NewAttachmentInput {
+        part_id: "1.2".to_string(),
+        filename: Some("invoices_2026.csv".to_string()),
+        content_type: "text/csv".to_string(),
+        content_id: None,
+        data: b"id,total\n1,100\n".to_vec(),
+    }];
+    let t2 = store.insert_message(t2_in).await.unwrap();
+
+    // Thread 3: plain message without attachments from Dave, read
+    let mut t3_in = sample_message(
+        "Coffee Chat",
+        "Dave <dave@example.test>",
+        "Let us catch up next Tuesday.",
+        1_700_200_040_000,
+    );
+    t3_in.to_addrs = vec!["owner@contract.test".to_string()];
+    t3_in.label_ids = vec![LABEL_INBOX.to_string()];
+    let t3 = store.insert_message(t3_in).await.unwrap();
+
+    // 3. Verify `get_threads_metadata` is batched, sorted, and BLOB-free
+    assert!(store.get_threads_metadata(&[]).await.unwrap().is_empty());
+    let meta_map = store
+        .get_threads_metadata(&[
+            t1_m1.thread_id.clone(),
+            t1_m1.thread_id.clone(),
+            t2.thread_id.clone(),
+            "nonexistent_thread".to_string(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(meta_map.len(), 2);
+    let t1_meta = &meta_map[&t1_m1.thread_id];
+    assert_eq!(t1_meta.len(), 2);
+    assert_eq!(t1_meta[0].id, t1_m1.id);
+    assert_eq!(t1_meta[1].id, t1_m2.id);
+    for msg in t1_meta {
+        assert!(
+            msg.raw_rfc2822.is_empty(),
+            "get_threads_metadata must omit raw_rfc2822"
+        );
+        assert!(
+            msg.html_body.is_none(),
+            "get_threads_metadata must omit html_body"
+        );
+        assert!(
+            msg.text_body.is_empty(),
+            "get_threads_metadata must omit text_body"
+        );
+        assert!(!msg.label_ids.is_empty());
+    }
+
+    // 4. Verify `get_thread_annotations` batched lookup
+    store
+        .patch_thread_annotation(
+            &t1_m1.thread_id,
+            &ThreadAnnotationPatch {
+                summary: Some("Budget thread".to_string()),
+                waiting_on: Some(WaitingOn::None),
+                ..Default::default()
+            },
+            Some("test-agent"),
+        )
+        .await
+        .unwrap();
+    store
+        .patch_thread_annotation(
+            &t2.thread_id,
+            &ThreadAnnotationPatch {
+                needs_reply: Some(true),
+                ..Default::default()
+            },
+            Some("test-agent"),
+        )
+        .await
+        .unwrap();
+
+    assert!(store.get_thread_annotations(&[]).await.unwrap().is_empty());
+    let ann_map = store
+        .get_thread_annotations(&[
+            t1_m1.thread_id.clone(),
+            t2.thread_id.clone(),
+            t3.thread_id.clone(),
+            t1_m1.thread_id.clone(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(ann_map.len(), 2);
+    assert_eq!(ann_map[&t1_m1.thread_id].waiting_on, Some(WaitingOn::None));
+    assert_eq!(ann_map[&t2.thread_id].needs_reply, Some(true));
+
+    // 5. Verify single-pass `list_labels` counts match `get_label` for every label
+    let labels = store.list_labels().await.unwrap();
+    let inbox = labels.iter().find(|l| l.id == LABEL_INBOX).unwrap();
+    assert_eq!(inbox.messages_total, 4);
+    assert_eq!(inbox.messages_unread, 2);
+    assert_eq!(inbox.threads_total, 3);
+    assert_eq!(inbox.threads_unread, 2);
+
+    let finance_q4 = labels.iter().find(|l| l.id == work_lbl.id).unwrap();
+    assert_eq!(finance_q4.messages_total, 1);
+    assert_eq!(finance_q4.messages_unread, 0);
+    assert_eq!(finance_q4.threads_total, 1);
+    assert_eq!(finance_q4.threads_unread, 0);
+
+    let finance_empty = labels.iter().find(|l| l.id == empty_lbl.id).unwrap();
+    assert_eq!(finance_empty.messages_total, 0);
+    assert_eq!(finance_empty.messages_unread, 0);
+    assert_eq!(finance_empty.threads_total, 0);
+    assert_eq!(finance_empty.threads_unread, 0);
+
+    for lbl in &labels {
+        let single = store.get_label(&lbl.id).await.unwrap().unwrap();
+        assert_eq!(lbl.messages_total, single.messages_total);
+        assert_eq!(lbl.messages_unread, single.messages_unread);
+        assert_eq!(lbl.threads_total, single.threads_total);
+        assert_eq!(lbl.threads_unread, single.threads_unread);
+    }
+
+    // 6. Verify Gmail `q=` SQL pushdown & BLOB-free `filename:` across `list_messages` and `list_threads`
+    let pdf_msgs = store
+        .list_messages(&MessageListQuery {
+            q: Some("filename:pdf".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(pdf_msgs.messages.len(), 1);
+    assert_eq!(pdf_msgs.messages[0].id, t1_m2.id);
+    if is_sql {
+        assert!(
+            pdf_msgs.messages[0].raw_rfc2822.is_empty(),
+            "SQL filename: search must NOT load raw_rfc2822 BLOBs"
+        );
+        assert!(pdf_msgs.messages[0].html_body.is_none());
+    }
+
+    let neg_pdf_with_att = store
+        .list_messages(&MessageListQuery {
+            q: Some("has:attachment -filename:pdf".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(neg_pdf_with_att.messages.len(), 1);
+    assert_eq!(neg_pdf_with_att.messages[0].id, t2.id);
+
+    let from_or = store
+        .list_messages(&MessageListQuery {
+            q: Some("from:alice@acme.test OR from:carol@vendor.test".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(from_or.messages.len(), 2);
+    let from_or_ids: std::collections::HashSet<&str> =
+        from_or.messages.iter().map(|m| m.id.as_str()).collect();
+    assert!(from_or_ids.contains(t1_m1.id.as_str()));
+    assert!(from_or_ids.contains(t2.id.as_str()));
+
+    let fts_and_from = store
+        .list_messages(&MessageListQuery {
+            q: Some("budget from:bob has:attachment".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(fts_and_from.messages.len(), 1);
+    assert_eq!(fts_and_from.messages[0].id, t1_m2.id);
+
+    let negated_text = store
+        .list_messages(&MessageListQuery {
+            q: Some("-budget -invoice -planning".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(negated_text.messages.len(), 1);
+    assert_eq!(negated_text.messages[0].id, t3.id);
+
+    let date_bounded = store
+        .list_messages(&MessageListQuery {
+            q: Some("after:1700200015000 before:1700200035000".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(date_bounded.messages.len(), 2);
+
+    // Thread-level `list_threads`: label `work_lbl` is on t1_m1, while `q="filename:pdf budget"` matches t1_m2.
+    // Must return thread 1 with BOTH visible messages and zero raw_rfc2822 BLOBs on SQL backends!
+    let thr_q = store
+        .list_threads(&MessageListQuery {
+            label_ids: vec![work_lbl.id.clone()],
+            q: Some("filename:pdf budget".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(thr_q.threads.len(), 1);
+    assert_eq!(thr_q.threads[0].id, t1_m1.thread_id);
+    assert_eq!(thr_q.threads[0].messages.len(), 2);
+    if is_sql {
+        for m in &thr_q.threads[0].messages {
+            assert!(
+                m.raw_rfc2822.is_empty(),
+                "SQL list_threads with filename: must NOT load raw_rfc2822 BLOBs"
+            );
+        }
+    }
+
+    // Disjunction on filename inside `list_threads`
+    let thr_or_file = store
+        .list_threads(&MessageListQuery {
+            q: Some("filename:pdf OR filename:csv".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(thr_or_file.threads.len(), 2);
+
+    // `list_thread_summaries` with `q=` matches Thread 1 via materialized FTS/tsvector
+    let summaries_q = store
+        .list_thread_summaries(&AiThreadQuery {
+            q: Some("budget".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(summaries_q.threads.len(), 1);
+    assert_eq!(summaries_q.threads[0].id, t1_m1.thread_id);
+    assert_eq!(summaries_q.threads[0].message_count, 2);
 }
 
 // ============================================================================
