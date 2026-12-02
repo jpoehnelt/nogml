@@ -257,11 +257,7 @@ pub async fn execute_unsubscribe_with_source(
     let info = if let Some(cached) = msg.unsubscribe.clone() {
         cached
     } else {
-        let raw_bytes = if msg.raw_rfc2822.is_empty() {
-            state.load_raw_rfc2822(&msg).await?
-        } else {
-            msg.raw_rfc2822.clone()
-        };
+        let raw_bytes = state.load_raw_rfc2822(&msg).await?;
         parse_unsubscribe_from_raw(&raw_bytes).ok_or_else(|| {
             AppError::validation(
                 format!(

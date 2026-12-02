@@ -42,7 +42,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState, MailboxState,
-    auth::Principal,
+    auth::{OperatorPrincipal, Principal},
     config::{Config, SyncMode},
     error::{AiError, AppError, AppResult},
     events::{EventEnvelope, EventSource, MailEvent},
@@ -1227,13 +1227,11 @@ pub async fn execute_send_draft_with_context(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("<{}@{}>", Uuid::new_v4(), state.config.default_domain));
 
-    let mut old_att_ids = Vec::new();
     let mut loaded_attachments: Vec<NewAttachmentInput> = Vec::new();
     let mut outbound_attachments: Vec<OutboundAttachment> = Vec::new();
     if msg.has_attachments {
         let metas = state.store.list_attachment_meta(&msg.id).await?;
         for (idx, meta) in metas.into_iter().enumerate() {
-            old_att_ids.push(meta.id.clone());
             if let Some(att) = state.store.get_attachment(&msg.id, &meta.id).await? {
                 let data = state.load_attachment_bytes(&att).await?;
                 outbound_attachments.push(OutboundAttachment {
@@ -1294,8 +1292,7 @@ pub async fn execute_send_draft_with_context(
     let (upstream_gmail_id, upstream_thread_id) =
         crate::transport::upstream_gmail_ids_from_send(&send_outcome, resolved_upstream_tid);
 
-    let _ = state.store.delete_draft(draft_id).await?;
-    let _ = state.post_delete_message(&msg.id, &old_att_ids).await;
+    let _ = state.delete_draft(draft_id).await?;
 
     let stored = state
         .store
@@ -2525,21 +2522,7 @@ pub async fn execute_approve_approval(
         .collect();
 
     if let Some(ref draft_id) = approval.draft_id {
-        let draft_msg_id = state
-            .store
-            .get_draft(draft_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|d| d.message.id);
-        let att_ids = match draft_msg_id.as_deref() {
-            Some(mid) => state.collect_external_attachment_ids(mid).await,
-            None => Vec::new(),
-        };
-        let _ = state.store.delete_draft(draft_id).await;
-        if let Some(mid) = draft_msg_id {
-            let _ = state.post_delete_message(&mid, &att_ids).await;
-        }
+        let _ = state.delete_draft(draft_id).await;
     }
 
     let stored = state
@@ -2839,7 +2822,7 @@ pub fn to_compact_message(
     let unsubscribe = sanitize_unsubscribe(
         msg.unsubscribe
             .clone()
-            .or_else(|| parse_unsubscribe_from_raw(&msg.raw_rfc2822)),
+            .or_else(|| parse_unsubscribe_from_raw(msg.raw_rfc2822_inline())),
         guard,
     );
 
@@ -4698,7 +4681,7 @@ async fn delete_draft_handler(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AiError> {
     validate_resource_id(&id)?;
-    let deleted = state.store.delete_draft(&id).await?;
+    let deleted = state.delete_draft(&id).await?;
     if !deleted {
         return Err(AppError::NotFound(format!("Draft '{id}' not found")).into());
     }
@@ -5297,12 +5280,9 @@ struct PauseDeliverabilityRequest {
 
 async fn list_suppressions_handler(
     MailboxState(state): MailboxState,
-    principal: Option<Extension<Principal>>,
+    _operator: OperatorPrincipal,
     Query(params): Query<ListSuppressionsParams>,
 ) -> Result<Json<Value>, AiError> {
-    if let Some(Extension(ref p)) = principal {
-        p.require_global_admin()?;
-    }
     let reason = match params
         .reason
         .as_deref()
@@ -5359,13 +5339,10 @@ async fn list_suppressions_handler(
 
 async fn add_suppression_handler(
     MailboxState(state): MailboxState,
-    principal: Option<Extension<Principal>>,
+    OperatorPrincipal(operator): OperatorPrincipal,
     Query(query): Query<FieldsQuery>,
     Json(req): Json<AddSuppressionRequest>,
 ) -> Result<(StatusCode, Json<Value>), AiError> {
-    if let Some(Extension(ref p)) = principal {
-        p.require_global_admin()?;
-    }
     let reason = match req
         .reason
         .as_deref()
@@ -5415,7 +5392,7 @@ async fn add_suppression_handler(
     state.metrics.inc_suppression_added();
     state
         .record_audit(
-            principal.as_ref().map(|Extension(p)| p),
+            Some(&operator),
             "/v1",
             "suppression.add",
             vec![entry.email.clone()],
@@ -5433,13 +5410,10 @@ async fn add_suppression_handler(
 
 async fn delete_suppression_handler(
     MailboxState(state): MailboxState,
-    principal: Option<Extension<Principal>>,
+    OperatorPrincipal(operator): OperatorPrincipal,
     Path(email): Path<String>,
     Query(query): Query<FieldsQuery>,
 ) -> Result<Json<Value>, AiError> {
-    if let Some(Extension(ref p)) = principal {
-        p.require_global_admin()?;
-    }
     let normalized = crate::storage::validate_and_normalize_suppression_email(&email)?;
     let deleted = state.store.delete_suppression(&normalized).await?;
     if !deleted {
@@ -5449,7 +5423,7 @@ async fn delete_suppression_handler(
     }
     state
         .record_audit(
-            principal.as_ref().map(|Extension(p)| p),
+            Some(&operator),
             "/v1",
             "suppression.remove",
             vec![normalized.clone()],
@@ -5580,13 +5554,10 @@ async fn get_deliverability_stats_handler(
 
 async fn resume_deliverability_domain_handler(
     MailboxState(state): MailboxState,
-    principal: Option<Extension<Principal>>,
+    OperatorPrincipal(operator): OperatorPrincipal,
     Path(domain): Path<String>,
     Query(query): Query<FieldsQuery>,
 ) -> Result<Json<Value>, AiError> {
-    if let Some(Extension(ref p)) = principal {
-        p.require_global_admin()?;
-    }
     let norm = crate::storage::validate_deliverability_domain(&domain)?;
     let now_ms = Utc::now().timestamp_millis();
     state
@@ -5604,7 +5575,7 @@ async fn resume_deliverability_domain_handler(
 
     state
         .record_audit(
-            principal.as_ref().map(|Extension(p)| p),
+            Some(&operator),
             "/v1",
             "deliverability.resume",
             vec![norm.clone()],
@@ -5623,14 +5594,11 @@ async fn resume_deliverability_domain_handler(
 
 async fn pause_deliverability_domain_handler(
     MailboxState(state): MailboxState,
-    principal: Option<Extension<Principal>>,
+    OperatorPrincipal(operator): OperatorPrincipal,
     Path(domain): Path<String>,
     Query(query): Query<FieldsQuery>,
     body_bytes: Bytes,
 ) -> Result<Json<Value>, AiError> {
-    if let Some(Extension(ref p)) = principal {
-        p.require_global_admin()?;
-    }
     let norm = crate::storage::validate_deliverability_domain(&domain)?;
     let req: PauseDeliverabilityRequest = if body_bytes.is_empty() {
         PauseDeliverabilityRequest::default()
@@ -5653,7 +5621,7 @@ async fn pause_deliverability_domain_handler(
 
     state
         .record_audit(
-            principal.as_ref().map(|Extension(p)| p),
+            Some(&operator),
             "/v1",
             "deliverability.pause",
             vec![norm.clone()],

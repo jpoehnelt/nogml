@@ -1249,14 +1249,10 @@ impl SyncSource for GmailImapSyncSource {
                             report.messages_updated += 1;
                         }
                         multi_folder_vanished_candidates.insert(existing.id);
-                    } else if let Some(ref up_id) = existing.upstream_gmail_id {
-                        let att_ids = state.collect_external_attachment_ids(&existing.id).await;
-                        if let Some(removed) =
-                            state.store.delete_message_by_upstream_id(up_id).await?
-                        {
-                            let _ = state.post_delete_message(&removed.id, &att_ids).await;
-                            report.messages_deleted += 1;
-                        }
+                    } else if let Some(ref up_id) = existing.upstream_gmail_id
+                        && state.delete_message_by_upstream_id(up_id).await?
+                    {
+                        report.messages_deleted += 1;
                     }
                 }
             }
@@ -1422,12 +1418,9 @@ impl SyncSource for GmailImapSyncSource {
                 }
                 if let Some(msg) = state.store.get_message(&candidate_id).await?
                     && let Some(ref up_id) = msg.upstream_gmail_id
+                    && state.delete_message_by_upstream_id(up_id).await?
                 {
-                    let att_ids = state.collect_external_attachment_ids(&msg.id).await;
-                    if let Some(removed) = state.store.delete_message_by_upstream_id(up_id).await? {
-                        let _ = state.post_delete_message(&removed.id, &att_ids).await;
-                        report.messages_deleted += 1;
-                    }
+                    report.messages_deleted += 1;
                 }
             }
         }
@@ -3233,10 +3226,7 @@ fn build_append_flags(msg: &StoredMessage, is_draft: bool) -> String {
     flags.join(" ")
 }
 
-fn build_append_raw_bytes(msg: &StoredMessage) -> Vec<u8> {
-    if !msg.raw_rfc2822.is_empty() {
-        return msg.raw_rfc2822.clone();
-    }
+fn synthesize_append_raw_bytes(msg: &StoredMessage) -> Vec<u8> {
     let mut raw = String::new();
     if !msg.from_addr.is_empty() {
         raw.push_str(&format!("From: {}\r\n", msg.from_addr));
@@ -3276,7 +3266,7 @@ async fn push_local_message_via_append(
     let raw_bytes = if !hydrated_raw.is_empty() {
         hydrated_raw
     } else {
-        build_append_raw_bytes(msg)
+        synthesize_append_raw_bytes(msg)
     };
 
     let mut appended: Option<(String, AppendOutcome)> = None;

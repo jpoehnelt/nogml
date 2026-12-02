@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::{
     AppState,
     ai::safety::validate_single_recipient,
-    auth::Principal,
+    auth::{OperatorPrincipal, Principal},
     config::normalize_mailbox_id,
     domains::{
         DnsRecord, DomainProviderKind, DomainRecord, DomainStatus, DomainUpdate, NewDomainInput,
@@ -59,6 +59,39 @@ where
 
 fn is_global_admin_principal(principal: Option<&Principal>) -> bool {
     principal.is_none_or(Principal::is_global_admin)
+}
+
+fn apply_manual_domain_override(
+    _operator: &OperatorPrincipal,
+    existing: &DomainRecord,
+    req: PatchDomainRequest,
+    update: &mut DomainUpdate,
+    now: chrono::DateTime<Utc>,
+) {
+    if let Some(status) = req.status {
+        update.status = Some(status);
+        update.verified_at = if status == DomainStatus::Verified {
+            Some(existing.verified_at.or(Some(now)))
+        } else {
+            Some(None)
+        };
+    }
+    if let Some(v) = req.dkim_verified {
+        update.dkim_verified = Some(v);
+    }
+    if let Some(v) = req.spf_verified {
+        update.spf_verified = Some(v);
+    }
+    if let Some(v) = req.dmarc_verified {
+        update.dmarc_verified = Some(v);
+    }
+    if let Some(v) = req.mx_verified {
+        update.mx_verified = Some(v);
+    }
+    if let Some(records) = req.dns_records {
+        update.dns_records = Some(records);
+    }
+    update.last_checked_at = Some(Some(now));
 }
 
 fn authorize_mailbox_access(
@@ -264,7 +297,7 @@ pub async fn execute_patch_domain(
 
     let mut update = DomainUpdate::default();
 
-    if let Some(catch_all_opt) = req.catch_all_mailbox {
+    if let Some(ref catch_all_opt) = req.catch_all_mailbox {
         match catch_all_opt
             .as_deref()
             .map(str::trim)
@@ -302,37 +335,16 @@ pub async fn execute_patch_domain(
                 )),
             ));
         }
-        if !is_global_admin_principal(principal) {
-            return Err(AppError::Forbidden(
-                "Global admin token is required to manually override domain verification status"
-                    .to_string(),
-            ));
-        }
-        let now = Utc::now();
-        if let Some(status) = req.status {
-            update.status = Some(status);
-            update.verified_at = if status == DomainStatus::Verified {
-                Some(existing.verified_at.or(Some(now)))
-            } else {
-                Some(None)
-            };
-        }
-        if let Some(v) = req.dkim_verified {
-            update.dkim_verified = Some(v);
-        }
-        if let Some(v) = req.spf_verified {
-            update.spf_verified = Some(v);
-        }
-        if let Some(v) = req.dmarc_verified {
-            update.dmarc_verified = Some(v);
-        }
-        if let Some(v) = req.mx_verified {
-            update.mx_verified = Some(v);
-        }
-        if let Some(records) = req.dns_records {
-            update.dns_records = Some(records);
-        }
-        update.last_checked_at = Some(Some(now));
+        let operator = match principal {
+            Some(p) => OperatorPrincipal::try_from_principal(p.clone()).map_err(|_| {
+                AppError::Forbidden(
+                    "Global admin token is required to manually override domain verification status"
+                        .to_string(),
+                )
+            })?,
+            None => OperatorPrincipal(Principal::full_access(state.mailbox_id())),
+        };
+        apply_manual_domain_override(&operator, &existing, req, &mut update, Utc::now());
     }
 
     let updated = state.store.update_domain(&domain, &update).await?;

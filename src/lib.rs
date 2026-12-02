@@ -796,7 +796,10 @@ impl AppState {
             && let Some(ref password) = msa.password
             && !password.is_empty()
         {
-            msa.password = Some(self.cipher.encrypt(password)?);
+            msa.password = Some(crate::crypto::EncryptedSecret::from_plaintext(
+                &self.cipher,
+                password.as_stored(),
+            )?);
         }
         Ok(())
     }
@@ -807,7 +810,8 @@ impl AppState {
             && let Some(ref password) = msa.password
             && !password.is_empty()
         {
-            msa.password = Some(self.cipher.decrypt(password)?);
+            let plain = password.expose(&self.cipher)?;
+            msa.password = Some(crate::crypto::EncryptedSecret::from_stored(plain.as_str()));
         }
         Ok(())
     }
@@ -924,14 +928,23 @@ impl AppState {
     }
 
     /// Load a message's raw RFC 2822 bytes, serving from external `BlobStore` when present
-    /// and falling back to `msg.raw_rfc2822`.
+    /// and falling back to `msg.raw_rfc2822_inline()`.
     pub async fn load_raw_rfc2822(&self, msg: &StoredMessage) -> AppResult<Vec<u8>> {
         if is_external_blob_store(self.blobs.as_ref())
             && let Some(bytes) = self.blobs.get(&raw_message_blob_key(&msg.id)).await?
         {
             return Ok(bytes);
         }
-        Ok(msg.raw_rfc2822.clone())
+        Ok(msg.raw_rfc2822_inline().to_vec())
+    }
+
+    /// Hydrate `msg`'s inline raw RFC 2822 bytes from external `BlobStore` when active.
+    pub async fn hydrate_raw_rfc2822(&self, msg: &mut StoredMessage) -> AppResult<()> {
+        if is_external_blob_store(self.blobs.as_ref()) {
+            let bytes = self.load_raw_rfc2822(msg).await?;
+            msg.set_raw_rfc2822_inline(bytes);
+        }
+        Ok(())
     }
 
     /// Load an attachment's raw bytes, serving from external `BlobStore` when present
@@ -980,6 +993,173 @@ impl AppState {
         }
         let _ = self.search.remove(message_id).await;
         Ok(())
+    }
+
+    /// Atomically delete a message by ID from `MailStore` and clean up its external blobs
+    /// and `SearchIndex` entry.
+    pub async fn delete_message(&self, id: &str) -> AppResult<bool> {
+        let att_ids = self.collect_external_attachment_ids(id).await;
+        let deleted = self.store.delete_message(id).await?;
+        if deleted {
+            let _ = self.post_delete_message(id, &att_ids).await;
+        }
+        Ok(deleted)
+    }
+
+    /// Atomically delete a message by upstream Gmail/IMAP ID from `MailStore`, clean up its
+    /// external blobs and `SearchIndex` entry, and return the deleted [`StoredMessage`] if found.
+    pub async fn delete_message_by_upstream_id_returning(
+        &self,
+        upstream_id: &str,
+    ) -> AppResult<Option<StoredMessage>> {
+        let att_ids = match self.store.find_message_by_upstream_id(upstream_id).await? {
+            Some(existing) => self.collect_external_attachment_ids(&existing.id).await,
+            None => Vec::new(),
+        };
+        let removed = self
+            .store
+            .delete_message_by_upstream_id(upstream_id)
+            .await?;
+        if let Some(ref msg) = removed {
+            let _ = self.post_delete_message(&msg.id, &att_ids).await;
+        }
+        Ok(removed)
+    }
+
+    /// Atomically delete a message by upstream Gmail/IMAP ID from `MailStore` and clean up
+    /// its external blobs and `SearchIndex` entry.
+    pub async fn delete_message_by_upstream_id(&self, upstream_id: &str) -> AppResult<bool> {
+        Ok(self
+            .delete_message_by_upstream_id_returning(upstream_id)
+            .await?
+            .is_some())
+    }
+
+    /// Atomically batch-delete messages by ID from `MailStore` and clean up their external
+    /// blobs and `SearchIndex` entries.
+    pub async fn batch_delete_messages(&self, ids: &[String]) -> AppResult<()> {
+        let mut to_clean = Vec::with_capacity(ids.len());
+        for id in ids {
+            let att_ids = self.collect_external_attachment_ids(id).await;
+            to_clean.push((id.clone(), att_ids));
+        }
+        self.store.batch_delete_messages(ids).await?;
+        for (id, att_ids) in to_clean {
+            let _ = self.post_delete_message(&id, &att_ids).await;
+        }
+        Ok(())
+    }
+
+    /// Atomically delete a thread and all its messages from `MailStore`, clean up every
+    /// message's external blobs and `SearchIndex` entry, and return the deleted messages when found.
+    pub async fn delete_thread_returning(
+        &self,
+        thread_id: &str,
+    ) -> AppResult<Option<Vec<StoredMessage>>> {
+        let mut existing_with_atts = Vec::new();
+        if let Some(detail) = self.store.get_thread(thread_id).await? {
+            for msg in detail.messages {
+                let att_ids = self.collect_external_attachment_ids(&msg.id).await;
+                existing_with_atts.push((msg, att_ids));
+            }
+        }
+        let deleted = self.store.delete_thread(thread_id).await?;
+        if !deleted {
+            return Ok(None);
+        }
+        let mut deleted_msgs = Vec::with_capacity(existing_with_atts.len());
+        for (msg, att_ids) in existing_with_atts {
+            let _ = self.post_delete_message(&msg.id, &att_ids).await;
+            deleted_msgs.push(msg);
+        }
+        Ok(Some(deleted_msgs))
+    }
+
+    /// Atomically delete a thread and all its messages from `MailStore` and clean up every
+    /// message's external blobs and `SearchIndex` entry.
+    pub async fn delete_thread(&self, thread_id: &str) -> AppResult<bool> {
+        Ok(self.delete_thread_returning(thread_id).await?.is_some())
+    }
+
+    /// Atomically delete a draft from `MailStore`, clean up its underlying message's external
+    /// blobs and `SearchIndex` entry, and return the deleted [`StoredDraft`] when found.
+    pub async fn delete_draft_returning(
+        &self,
+        draft_id: &str,
+    ) -> AppResult<Option<crate::storage::StoredDraft>> {
+        let existing = self.store.get_draft(draft_id).await?;
+        let att_ids = match existing.as_ref() {
+            Some(d) => self.collect_external_attachment_ids(&d.message.id).await,
+            None => Vec::new(),
+        };
+        let deleted = self.store.delete_draft(draft_id).await?;
+        if !deleted {
+            return Ok(None);
+        }
+        if let Some(ref d) = existing {
+            let _ = self.post_delete_message(&d.message.id, &att_ids).await;
+        }
+        Ok(existing)
+    }
+
+    /// Atomically delete a draft from `MailStore` and clean up its underlying message's
+    /// external blobs and `SearchIndex` entry.
+    pub async fn delete_draft(&self, draft_id: &str) -> AppResult<bool> {
+        let existing = self.store.get_draft(draft_id).await?;
+        let att_ids = match existing.as_ref() {
+            Some(d) => self.collect_external_attachment_ids(&d.message.id).await,
+            None => Vec::new(),
+        };
+        let deleted = self.store.delete_draft(draft_id).await?;
+        if deleted && let Some(ref d) = existing {
+            let _ = self.post_delete_message(&d.message.id, &att_ids).await;
+        }
+        Ok(deleted)
+    }
+
+    /// Update a draft in `MailStore`, remove external blobs and search index entry for the
+    /// replaced draft message, and mirror/index the new draft message.
+    pub async fn update_draft(
+        &self,
+        draft_id: &str,
+        input: crate::storage::NewMessageInput,
+    ) -> AppResult<crate::storage::StoredDraft> {
+        let old = self.store.get_draft(draft_id).await?;
+        let old_att_ids = match old.as_ref() {
+            Some(d) => self.collect_external_attachment_ids(&d.message.id).await,
+            None => Vec::new(),
+        };
+        let updated = self.store.update_draft(draft_id, input).await?;
+        if let Some(prev) = old
+            && prev.message.id != updated.message.id
+        {
+            let _ = self
+                .post_delete_message(&prev.message.id, &old_att_ids)
+                .await;
+        }
+        self.post_store_message(&updated.message).await?;
+        Ok(updated)
+    }
+
+    /// Expunge `\Deleted` IMAP messages from `mailbox_name` and clean up external blobs and
+    /// `SearchIndex` entries for every permanently deleted message.
+    pub async fn imap_expunge_uids(
+        &self,
+        mailbox_name: &str,
+        uid_ranges: Option<&[(u32, u32)]>,
+    ) -> AppResult<Vec<crate::storage::ImapExpungedEntry>> {
+        let expunged = self
+            .store
+            .imap_expunge_uids(mailbox_name, uid_ranges)
+            .await?;
+        for entry in &expunged {
+            if entry.permanently_deleted {
+                let _ = self
+                    .post_delete_message(&entry.message_id, &entry.attachment_ids)
+                    .await;
+            }
+        }
+        Ok(expunged)
     }
 
     /// Return a per-`(mailbox_id, scope, key)` async mutex so concurrent retries with the same

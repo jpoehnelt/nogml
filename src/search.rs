@@ -820,18 +820,19 @@ fn matches_filename(
     pattern: &str,
     attachment_filenames: Option<&[String]>,
 ) -> bool {
+    let raw = msg.raw_rfc2822_inline();
     if let Some(names) = attachment_filenames {
         if names.iter().any(|name| contains_ci(name, pattern)) {
             return true;
         }
-        if msg.raw_rfc2822.is_empty() {
+        if raw.is_empty() {
             return false;
         }
     }
-    if msg.raw_rfc2822.is_empty() {
+    if raw.is_empty() {
         return false;
     }
-    let Some(parsed) = MessageParser::new().parse(&msg.raw_rfc2822) else {
+    let Some(parsed) = MessageParser::new().parse(raw) else {
         return false;
     };
 

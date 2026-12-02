@@ -1259,7 +1259,7 @@ impl McpServer {
             #[serde(default)]
             webhook_url: Option<String>,
             #[serde(default)]
-            webhook_secret: Option<String>,
+            webhook_secret: Option<crate::crypto::EncryptedSecret>,
         }
 
         let parsed: Args = serde_json::from_value(args)?;

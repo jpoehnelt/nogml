@@ -458,6 +458,92 @@ impl SecretCipher {
     }
 }
 
+/// Stored secret newtype backed by [`Zeroizing`] memory that serializes transparently as a
+/// string (`enc:v1:...` ciphertext when encrypted at rest, or legacy plaintext when disabled
+/// or prior to key rotation).
+///
+/// Forces callers to decrypt explicitly through [`EncryptedSecret::expose`] and always redacts
+/// its contents as `"[REDACTED]"` in [`fmt::Debug`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct EncryptedSecret {
+    stored: Zeroizing<String>,
+}
+
+impl EncryptedSecret {
+    /// Encrypt `plaintext` using `cipher` and wrap the stored representation.
+    pub fn from_plaintext(cipher: &SecretCipher, plaintext: &str) -> AppResult<Self> {
+        let stored = cipher.encrypt(plaintext)?;
+        Ok(Self {
+            stored: Zeroizing::new(stored),
+        })
+    }
+
+    /// Wrap an already-stored string (ciphertext envelope or legacy/disabled plaintext).
+    pub fn from_stored(raw: impl Into<String>) -> Self {
+        Self {
+            stored: Zeroizing::new(raw.into()),
+        }
+    }
+
+    /// Decrypt and expose the plaintext wrapped in [`Zeroizing`] so it is wiped on drop.
+    pub fn expose(&self, cipher: &SecretCipher) -> AppResult<Zeroizing<String>> {
+        cipher.decrypt_zeroizing(&self.stored)
+    }
+
+    /// Borrow the raw stored string representation (`enc:v1:...` or plaintext).
+    pub fn as_stored(&self) -> &str {
+        &self.stored
+    }
+
+    /// Returns `true` when the stored value is empty.
+    pub fn is_empty(&self) -> bool {
+        self.stored.is_empty()
+    }
+
+    /// Returns `true` when the stored value carries the `enc:v1:` ciphertext envelope prefix.
+    pub fn is_encrypted(&self) -> bool {
+        SecretCipher::is_encrypted(&self.stored)
+    }
+
+    /// Returns `true` when `cipher` is enabled and this secret is plaintext or encrypted under
+    /// a non-primary `kid`.
+    pub fn needs_reencrypt(&self, cipher: &SecretCipher) -> bool {
+        cipher.needs_reencrypt(&self.stored)
+    }
+
+    /// Decrypt under `cipher` (primary or previous keys) and re-encrypt under the current
+    /// primary key.
+    pub fn reencrypt(&self, cipher: &SecretCipher) -> AppResult<Self> {
+        let plain = self.expose(cipher)?;
+        Self::from_plaintext(cipher, &plain)
+    }
+}
+
+impl fmt::Debug for EncryptedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(crate::secrets::REDACTED)
+    }
+}
+
+impl Serialize for EncryptedSecret {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.stored)
+    }
+}
+
+impl<'de> Deserialize<'de> for EncryptedSecret {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_stored(raw))
+    }
+}
+
 /// Per-mailbox counts returned by [`rotate_secrets`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MailboxRotationSummary {
@@ -512,12 +598,11 @@ pub async fn rotate_secrets(state: &AppState) -> AppResult<KeyRotationReport> {
         let mut settings_dirty = false;
         for entry in &mut settings.send_as {
             if let Some(ref mut msa) = entry.smtp_msa
-                && let Some(ref raw_pw) = msa.password
-                && !raw_pw.is_empty()
-                && mb_state.cipher.needs_reencrypt(raw_pw)
+                && let Some(ref secret) = msa.password
+                && !secret.is_empty()
+                && secret.needs_reencrypt(&mb_state.cipher)
             {
-                let plain = mb_state.cipher.decrypt_zeroizing(raw_pw)?;
-                msa.password = Some(mb_state.cipher.encrypt(&plain)?);
+                msa.password = Some(secret.reencrypt(&mb_state.cipher)?);
                 settings_dirty = true;
                 send_as_rotated += 1;
             }
@@ -528,12 +613,11 @@ pub async fn rotate_secrets(state: &AppState) -> AppResult<KeyRotationReport> {
 
         let rules = mb_state.store.list_inbox_rules().await?;
         for rule in rules {
-            if let Some(ref raw_secret) = rule.actions.webhook_secret
-                && !raw_secret.is_empty()
-                && mb_state.cipher.needs_reencrypt(raw_secret)
+            if let Some(ref secret) = rule.actions.webhook_secret
+                && !secret.is_empty()
+                && secret.needs_reencrypt(&mb_state.cipher)
             {
-                let plain = mb_state.cipher.decrypt_zeroizing(raw_secret)?;
-                let encrypted = mb_state.cipher.encrypt(&plain)?;
+                let encrypted = secret.reencrypt(&mb_state.cipher)?;
                 let mut next_actions = rule.actions.clone();
                 next_actions.webhook_secret = Some(encrypted);
                 let patch = InboxRulePatch {
@@ -783,7 +867,7 @@ mod tests {
                 port: 587,
                 security_mode: Some("starttls".to_string()),
                 username: Some("dyn".to_string()),
-                password: Some(c1.encrypt("dyn-smtp-pass").unwrap()),
+                password: Some(EncryptedSecret::from_plaintext(&c1, "dyn-smtp-pass").unwrap()),
             }),
         });
         dynamic_store.save_settings(settings).await.unwrap();
@@ -795,7 +879,9 @@ mod tests {
                 vip_only: false,
                 actions: InboxRuleActions {
                     webhook_url: Some("https://hooks.example.com/dyn".to_string()),
-                    webhook_secret: Some("legacy-plain-webhook-secret".to_string()),
+                    webhook_secret: Some(EncryptedSecret::from_stored(
+                        "legacy-plain-webhook-secret",
+                    )),
                     ..Default::default()
                 },
             })
@@ -823,16 +909,21 @@ mod tests {
         let stored_pw = rotated_settings
             .send_as
             .iter()
-            .find_map(|s| s.smtp_msa.as_ref()?.password.as_deref())
+            .find_map(|s| s.smtp_msa.as_ref()?.password.as_ref())
             .unwrap();
-        assert!(stored_pw.starts_with("enc:v1:k2:"));
-        assert_eq!(c2_strict.decrypt(stored_pw).unwrap(), "dyn-smtp-pass");
+        assert!(stored_pw.is_encrypted());
+        assert!(stored_pw.as_stored().starts_with("enc:v1:k2:"));
+        assert_eq!(
+            stored_pw.expose(&c2_strict).unwrap().as_str(),
+            "dyn-smtp-pass"
+        );
 
         let rotated_rules = dynamic_store.list_inbox_rules().await.unwrap();
-        let stored_wh = rotated_rules[0].actions.webhook_secret.as_deref().unwrap();
-        assert!(stored_wh.starts_with("enc:v1:k2:"));
+        let stored_wh = rotated_rules[0].actions.webhook_secret.as_ref().unwrap();
+        assert!(stored_wh.is_encrypted());
+        assert!(stored_wh.as_stored().starts_with("enc:v1:k2:"));
         assert_eq!(
-            c2_strict.decrypt(stored_wh).unwrap(),
+            stored_wh.expose(&c2_strict).unwrap().as_str(),
             "legacy-plain-webhook-secret"
         );
     }
@@ -864,5 +955,67 @@ mod tests {
             matches!(err, AppError::Storage(_)),
             "expected storage error, got {err:?}"
         );
+    }
+
+    #[test]
+    fn encrypted_secret_round_trips_across_modes_and_redacts_debug() {
+        let (_, k1) = generate_formatted_key("k1").unwrap();
+        let (_, k2) = generate_formatted_key("k2").unwrap();
+
+        // 1. Encrypted mode
+        let c1 = SecretCipher::from_raw_keys(Some(&k1), &[]).unwrap();
+        let secret = EncryptedSecret::from_plaintext(&c1, "my-smtp-secret-value").unwrap();
+        assert!(secret.is_encrypted());
+        assert!(!secret.is_empty());
+        assert!(secret.as_stored().starts_with("enc:v1:k1:"));
+        assert!(!secret.as_stored().contains("my-smtp-secret-value"));
+        assert_eq!(secret.expose(&c1).unwrap().as_str(), "my-smtp-secret-value");
+
+        // Redacted Debug never leaks stored ciphertext or plaintext
+        let dbg = format!("{secret:?}");
+        assert_eq!(dbg, crate::secrets::REDACTED);
+        assert!(!dbg.contains("my-smtp-secret-value"));
+        assert!(!dbg.contains("enc:v1:"));
+
+        // Transparent serde string round-trip
+        let json = serde_json::to_string(&secret).unwrap();
+        assert_eq!(json, serde_json::to_string(secret.as_stored()).unwrap());
+        let decoded: EncryptedSecret = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, secret);
+        assert_eq!(
+            decoded.expose(&c1).unwrap().as_str(),
+            "my-smtp-secret-value"
+        );
+
+        // Key rotation via needs_reencrypt + reencrypt
+        let c2 = SecretCipher::from_raw_keys(Some(&k2), std::slice::from_ref(&k1)).unwrap();
+        assert!(secret.needs_reencrypt(&c2));
+        let rotated = secret.reencrypt(&c2).unwrap();
+        assert!(rotated.as_stored().starts_with("enc:v1:k2:"));
+        assert!(!rotated.needs_reencrypt(&c2));
+        let c2_strict = SecretCipher::from_raw_keys_with_strict(Some(&k2), &[], true).unwrap();
+        assert_eq!(
+            rotated.expose(&c2_strict).unwrap().as_str(),
+            "my-smtp-secret-value"
+        );
+
+        // 2. Disabled mode passthrough + reserved prefix rejection
+        let disabled = SecretCipher::disabled();
+        let plain_secret =
+            EncryptedSecret::from_plaintext(&disabled, "disabled-mode-secret").unwrap();
+        assert!(!plain_secret.is_encrypted());
+        assert_eq!(plain_secret.as_stored(), "disabled-mode-secret");
+        assert_eq!(
+            plain_secret.expose(&disabled).unwrap().as_str(),
+            "disabled-mode-secret"
+        );
+        assert_eq!(format!("{plain_secret:?}"), crate::secrets::REDACTED);
+        assert!(EncryptedSecret::from_plaintext(&disabled, "enc:v1:k1:forged:tag").is_err());
+
+        // 3. Strict mode rejects legacy plaintext stored value
+        let legacy = EncryptedSecret::from_stored("legacy-plaintext-row");
+        assert!(!legacy.is_encrypted());
+        assert!(legacy.expose(&c2_strict).is_err());
+        assert_eq!(legacy.expose(&c1).unwrap().as_str(), "legacy-plaintext-row");
     }
 }

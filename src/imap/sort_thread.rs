@@ -315,10 +315,11 @@ pub fn message_sent_date_ms(msg: Option<&StoredMessage>, fallback_internal_ms: i
     let Some(m) = msg else {
         return fallback_internal_ms;
     };
-    if m.raw_rfc2822.is_empty() {
+    let raw = m.raw_rfc2822_inline();
+    if raw.is_empty() {
         return fallback_internal_ms;
     }
-    let Some(parsed) = MessageParser::new().parse(&m.raw_rfc2822) else {
+    let Some(parsed) = MessageParser::new().parse(raw) else {
         return fallback_internal_ms;
     };
     let Some(dt) = parsed.date() else {
@@ -406,8 +407,8 @@ pub fn extract_references_list(msg: &StoredMessage) -> Vec<String> {
 
     // Fallback: parse from raw RFC 2822 bytes if stored columns were empty.
     if acc.root.is_none()
-        && !msg.raw_rfc2822.is_empty()
-        && let Some(parsed) = MessageParser::new().parse(&msg.raw_rfc2822)
+        && msg.has_inline_raw_rfc2822()
+        && let Some(parsed) = MessageParser::new().parse(msg.raw_rfc2822_inline())
     {
         if let Some(ref_list) = parsed.references() {
             for raw_ref in ref_list.iter() {

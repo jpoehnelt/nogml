@@ -2114,7 +2114,7 @@ async fn contract_multi_mailbox_isolation(
                 archive: true,
                 mark_read: false,
                 webhook_url: Some("https://alice.example/hook".to_string()),
-                webhook_secret: Some("alice_secret".to_string()),
+                webhook_secret: Some(nogml::crypto::EncryptedSecret::from_stored("alice_secret")),
             },
         })
         .await
@@ -2728,7 +2728,9 @@ async fn contract_inbox_rules_crud(store: Arc<dyn MailStore>) {
                 archive: true,
                 mark_read: true,
                 webhook_url: Some(" https://hooks.example.com/disputes ".to_string()),
-                webhook_secret: Some("super-secret-key".to_string()),
+                webhook_secret: Some(nogml::crypto::EncryptedSecret::from_stored(
+                    "super-secret-key",
+                )),
             },
         })
         .await
@@ -2747,7 +2749,10 @@ async fn contract_inbox_rules_crud(store: Arc<dyn MailStore>) {
         Some("https://hooks.example.com/disputes")
     );
     assert_eq!(
-        r1.actions.webhook_secret.as_deref(),
+        r1.actions
+            .webhook_secret
+            .as_ref()
+            .map(nogml::crypto::EncryptedSecret::as_stored),
         Some("super-secret-key")
     );
     assert_eq!(r1.created_at_ms, r1.updated_at_ms);
@@ -2799,7 +2804,11 @@ async fn contract_inbox_rules_crud(store: Arc<dyn MailStore>) {
     assert!(!patched.enabled);
     assert_eq!(patched.match_query, "from:@stripe.com subject:dispute");
     assert_eq!(
-        patched.actions.webhook_secret.as_deref(),
+        patched
+            .actions
+            .webhook_secret
+            .as_ref()
+            .map(nogml::crypto::EncryptedSecret::as_stored),
         Some("super-secret-key")
     );
     assert!(patched.updated_at_ms >= r1.updated_at_ms);

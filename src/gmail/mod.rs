@@ -296,12 +296,12 @@ fn format_gmail_message_with_attachments(
     match format {
         MessageFormat::Minimal => Ok(base),
         MessageFormat::Raw => Ok(Message {
-            raw: Some(mime::encode_base64url(&stored.raw_rfc2822)),
+            raw: Some(mime::encode_base64url(stored.raw_rfc2822_inline())),
             ..base
         }),
         MessageFormat::Metadata => {
             let payload = mime::build_gmail_payload(
-                &stored.raw_rfc2822,
+                stored.raw_rfc2822_inline(),
                 MessageFormat::Metadata,
                 metadata_headers,
                 attachment_ids,
@@ -310,7 +310,7 @@ fn format_gmail_message_with_attachments(
         }
         MessageFormat::Full => {
             let payload = mime::build_gmail_payload(
-                &stored.raw_rfc2822,
+                stored.raw_rfc2822_inline(),
                 MessageFormat::Full,
                 metadata_headers,
                 attachment_ids,
@@ -355,7 +355,7 @@ async fn format_gmail_message_from_store(
     let att_map = load_attachment_id_map(state, stored, format).await?;
     if format != MessageFormat::Minimal && is_external_blob_store(state.blobs.as_ref()) {
         let mut hydrated = stored.clone();
-        hydrated.raw_rfc2822 = state.load_raw_rfc2822(stored).await?;
+        state.hydrate_raw_rfc2822(&mut hydrated).await?;
         return format_gmail_message_with_attachments(
             &hydrated,
             format,
@@ -1820,25 +1820,12 @@ async fn delete_message(
     validate_resource_id(&id)?;
 
     let existing = state.store.get_message(&id).await?;
-    let att_ids: Vec<String> = if existing.is_some() && is_external_blob_store(state.blobs.as_ref())
-    {
-        state
-            .store
-            .list_attachment_meta(&id)
-            .await?
-            .into_iter()
-            .map(|a| a.id)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let deleted = state.store.delete_message(&id).await?;
+    let deleted = state.delete_message(&id).await?;
     if !deleted {
         return Err(AppError::NotFound(format!("Message '{id}' not found")));
     }
 
     if let Some(msg) = existing {
-        let _ = state.post_delete_message(&msg.id, &att_ids).await;
         state.events.publish(
             EventSource::Api,
             MailEvent::MessageDeleted {
@@ -1945,15 +1932,13 @@ async fn batch_delete_messages(
     let mut existing_msgs = Vec::with_capacity(req.ids.len());
     for id in &req.ids {
         if let Some(msg) = state.store.get_message(id).await? {
-            let att_ids = state.collect_external_attachment_ids(&msg.id).await;
-            existing_msgs.push((msg, att_ids));
+            existing_msgs.push(msg);
         }
     }
 
-    state.store.batch_delete_messages(&req.ids).await?;
+    state.batch_delete_messages(&req.ids).await?;
 
-    for (msg, att_ids) in existing_msgs {
-        let _ = state.post_delete_message(&msg.id, &att_ids).await;
+    for msg in existing_msgs {
         state.events.publish(
             EventSource::Api,
             MailEvent::MessageDeleted {
@@ -2237,21 +2222,12 @@ async fn delete_thread(
     resolve_user_id(&user_id, &state.config)?;
     validate_resource_id(&id)?;
 
-    let existing = state.store.get_thread(&id).await?;
-    let mut existing_with_atts = Vec::new();
-    if let Some(detail) = existing {
-        for msg in detail.messages {
-            let att_ids = state.collect_external_attachment_ids(&msg.id).await;
-            existing_with_atts.push((msg, att_ids));
-        }
-    }
-    let deleted = state.store.delete_thread(&id).await?;
-    if !deleted {
-        return Err(AppError::NotFound(format!("Thread '{id}' not found")));
-    }
+    let deleted_msgs = state
+        .delete_thread_returning(&id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Thread '{id}' not found")))?;
 
-    for (msg, att_ids) in existing_with_atts {
-        let _ = state.post_delete_message(&msg.id, &att_ids).await;
+    for msg in deleted_msgs {
         state.events.publish(
             EventSource::Api,
             MailEvent::MessageDeleted {
@@ -2585,8 +2561,7 @@ async fn complete_update_draft(
     principal: Option<&Principal>,
 ) -> AppResult<Draft> {
     let input = build_draft_message_input(state, &metadata, raw_bytes)?;
-    let draft = state.store.update_draft(draft_id, input).await?;
-    state.post_store_message(&draft.message).await?;
+    let draft = state.update_draft(draft_id, input).await?;
     state.events.publish(
         EventSource::Api,
         MailEvent::DraftCreated {
@@ -2647,11 +2622,6 @@ async fn complete_send_draft(
         },
     };
 
-    let existing_draft_att_ids = match existing_draft.as_ref() {
-        Some(d) => state.collect_external_attachment_ids(&d.message.id).await,
-        None => Vec::new(),
-    };
-
     let thread_id = metadata
         .message
         .as_ref()
@@ -2678,12 +2648,7 @@ async fn complete_send_draft(
     .await?;
 
     if let Some(ref did) = draft_id {
-        let deleted = state.store.delete_draft(did).await?;
-        if deleted && let Some(d) = existing_draft {
-            let _ = state
-                .post_delete_message(&d.message.id, &existing_draft_att_ids)
-                .await;
-        }
+        let _ = state.delete_draft(did).await?;
     }
 
     format_gmail_message(&stored, MessageFormat::Minimal, &[])
@@ -2791,27 +2756,19 @@ async fn delete_draft(
     resolve_user_id(&user_id, &state.config)?;
     validate_resource_id(&id)?;
 
-    let existing = state.store.get_draft(&id).await?;
-    let att_ids = match existing.as_ref() {
-        Some(d) => state.collect_external_attachment_ids(&d.message.id).await,
-        None => Vec::new(),
-    };
-    let deleted = state.store.delete_draft(&id).await?;
-    if !deleted {
-        return Err(AppError::NotFound(format!("Draft '{id}' not found")));
-    }
+    let deleted = state
+        .delete_draft_returning(&id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Draft '{id}' not found")))?;
 
-    if let Some(d) = existing {
-        let _ = state.post_delete_message(&d.message.id, &att_ids).await;
-        state.events.publish(
-            EventSource::Api,
-            MailEvent::MessageDeleted {
-                message_id: d.message.id,
-                thread_id: d.message.thread_id,
-                labels: d.message.label_ids,
-            },
-        );
-    }
+    state.events.publish(
+        EventSource::Api,
+        MailEvent::MessageDeleted {
+            message_id: deleted.message.id,
+            thread_id: deleted.message.thread_id,
+            labels: deleted.message.label_ids,
+        },
+    );
 
     state
         .record_audit(
