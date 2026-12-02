@@ -1,11 +1,15 @@
 //! Deliverability protection: persistent suppression lists, per-domain daily send
 //! quotas, rolling bounce/complaint circuit breakers, and outbound safety policies.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex as StdMutex},
+};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
     ai::safety::{
@@ -14,7 +18,8 @@ use crate::{
     config::Config,
     error::{AppError, AppResult},
     storage::{
-        MailStore, extract_email_domain, normalize_domain_lookup_key, normalize_optional_text,
+        MailStore, extract_email_domain, is_valid_bare_addr_spec, normalize_domain_lookup_key,
+        normalize_optional_text, parse_strict_single_mailbox,
     },
 };
 
@@ -28,6 +33,8 @@ pub const DEFAULT_DELIVERABILITY_MIN_SAMPLES: u64 = 20;
 pub const DEFAULT_DELIVERABILITY_WINDOW_SECS: u64 = 86_400;
 /// Milliseconds in a UTC day.
 pub const MILLIS_PER_DAY: i64 = 86_400_000;
+/// Maximum deduplicated recipients processed per inbound bounce/complaint webhook payload.
+pub const MAX_WEBHOOK_DELIVERABILITY_RECIPIENTS: usize = 500;
 
 /// Reason an email address was placed on the suppression list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -310,7 +317,8 @@ pub struct DomainDeliverabilityStats {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeliverabilityStatsResponse {
     pub config: DeliverabilityThresholds,
-    pub suppression_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppression_count: Option<u64>,
     pub domains: Vec<DomainDeliverabilityStats>,
 }
 
@@ -350,14 +358,105 @@ pub fn validate_deliverability_domain(raw: &str) -> AppResult<String> {
     Ok(norm)
 }
 
+fn strip_parenthesized_comments(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth: usize = 0;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if depth > 0 {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth -= 1;
+            }
+        } else if ch == '(' {
+            depth = 1;
+        } else if ch == ')' {
+            return None;
+        } else {
+            out.push(ch);
+        }
+    }
+    if depth != 0 || escaped {
+        return None;
+    }
+    Some(out)
+}
+
+/// Leniently extract a validated, lowercase bare email address from real-world webhook
+/// `From:` or recipient strings (including unquoted commas, parentheses, or RFC 5322 comments
+/// such as `Acme, Inc. <sender@example.com>` or `Support (Billing) <support@example.com>`).
+///
+/// Returns `None` if no valid bare `local@domain` address can be extracted.
+pub fn extract_lenient_email_address(raw: &str) -> Option<String> {
+    if raw.contains('\r') || raw.contains('\n') || raw.contains('\0') {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return None;
+    }
+
+    if let Ok(parsed) = parse_strict_single_mailbox(trimmed) {
+        return Some(parsed.email.to_ascii_lowercase());
+    }
+
+    if let Some(lt) = trimmed.rfind('<')
+        && let Some(rel_gt) = trimmed[lt + 1..].find('>')
+    {
+        let gt = lt + 1 + rel_gt;
+        let inner = trimmed[lt + 1..gt].trim();
+        let trailing = &trimmed[gt + 1..];
+        let trailing_ok = trailing.trim().is_empty()
+            || strip_parenthesized_comments(trailing)
+                .is_some_and(|stripped| stripped.trim().is_empty());
+        if trailing_ok && is_valid_bare_addr_spec(inner) {
+            return Some(inner.to_ascii_lowercase());
+        }
+    }
+
+    if let Some(stripped) = strip_parenthesized_comments(trimmed) {
+        let candidate = stripped.trim();
+        if is_valid_bare_addr_spec(candidate) {
+            return Some(candidate.to_ascii_lowercase());
+        }
+    }
+
+    None
+}
+
+/// Leniently extract and validate a webhook recipient email address before suppression and
+/// deliverability event recording.
+pub fn validate_lenient_webhook_recipient(raw: &str) -> Option<String> {
+    let extracted = extract_lenient_email_address(raw)?;
+    validate_and_normalize_suppression_email(&extracted).ok()
+}
+
 /// Extract normalized sender domain from a raw `From:` value, falling back to `default_domain`.
+///
+/// Extracts `<addr>` leniently (handling unquoted commas, parentheses, and comments) and
+/// validates the resulting DNS domain before returning it so malformed webhook `From:` headers
+/// never trigger validation errors.
 pub fn resolve_sender_domain(from: &str, default_domain: &str) -> String {
-    let email = extract_email_address(from);
-    let from_domain = normalize_deliverability_domain(&extract_email_domain(&email));
-    if !from_domain.is_empty() {
-        from_domain
+    if let Some(email) = extract_lenient_email_address(from) {
+        let from_domain = normalize_deliverability_domain(&extract_email_domain(&email));
+        if validate_deliverability_domain(&from_domain).is_ok() {
+            return from_domain;
+        }
+    }
+    let fallback = normalize_deliverability_domain(default_domain);
+    if validate_deliverability_domain(&fallback).is_ok() {
+        fallback
     } else {
-        normalize_deliverability_domain(default_domain)
+        String::new()
     }
 }
 
@@ -575,6 +674,127 @@ impl OutboundPolicy for SuppressionListPolicy {
     }
 }
 
+#[derive(Debug, Default)]
+struct DomainReservationState {
+    day_start_ms: i64,
+    in_flight: u64,
+}
+
+#[derive(Debug, Default)]
+struct DomainQuotaSlot {
+    /// Serializes per-domain quota check + in-flight reservation so concurrent sends
+    /// cannot observe the same persisted DB count before one increments `in_flight`.
+    check_lock: AsyncMutex<()>,
+    /// Synchronous reservation state so RAII [`DomainQuotaGuard`] can release on `Drop`
+    /// even on transport errors, early `?` returns, or task cancellation.
+    state: StdMutex<DomainReservationState>,
+}
+
+/// In-process per-domain daily send quota reservation tracker.
+#[derive(Debug, Default)]
+struct DomainQuotaTracker {
+    slots: StdMutex<HashMap<String, Arc<DomainQuotaSlot>>>,
+}
+
+impl DomainQuotaTracker {
+    fn slot(&self, domain: &str) -> Arc<DomainQuotaSlot> {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(domain.to_string())
+                .or_insert_with(|| Arc::new(DomainQuotaSlot::default())),
+        )
+    }
+
+    fn in_flight(&self, domain: &str, day_start_ms: i64) -> u64 {
+        let slot = {
+            let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(domain).cloned()
+        };
+        let Some(slot) = slot else {
+            return 0;
+        };
+        let state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.day_start_ms == day_start_ms {
+            state.in_flight
+        } else {
+            0
+        }
+    }
+}
+
+/// RAII reservation guard holding one daily send quota slot for a sender domain while an
+/// outbound transport send and `record_outbound_sent` are in flight.
+///
+/// Dropping this guard releases the in-flight reservation cleanly (whether after
+/// `record_outbound_sent` persisted the `sent` event or after a transport error/cancellation).
+#[derive(Debug)]
+pub struct DomainQuotaGuard {
+    slot: Arc<DomainQuotaSlot>,
+    day_start_ms: i64,
+    released: bool,
+}
+
+impl DomainQuotaGuard {
+    fn new(slot: Arc<DomainQuotaSlot>, day_start_ms: i64) -> Self {
+        Self {
+            slot,
+            day_start_ms,
+            released: false,
+        }
+    }
+
+    /// Explicitly release this reservation now.
+    pub fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.day_start_ms == self.day_start_ms {
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
+    }
+}
+
+impl Drop for DomainQuotaGuard {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+fn quota_denied_decision(domain: &str, effective_sent: u64, limit: u64) -> OutboundDecision {
+    OutboundDecision::Deny {
+        code: "daily_send_limit_exceeded".to_string(),
+        reason: format!(
+            "Outbound send blocked: domain '{domain}' reached daily send limit ({effective_sent}/{limit})"
+        ),
+        hint: Some(
+            "Wait until the next UTC day or increase NOGML_DAILY_SEND_LIMIT_PER_DOMAIN."
+                .to_string(),
+        ),
+    }
+}
+
+fn circuit_breaker_denied_decision(
+    domain: &str,
+    status: &CircuitBreakerStatus,
+) -> OutboundDecision {
+    let reason = status.reason.clone().unwrap_or_else(|| {
+        format!("Outbound send blocked: circuit breaker is open for domain '{domain}'")
+    });
+    OutboundDecision::Deny {
+        code: "deliverability_circuit_open".to_string(),
+        reason: format!("Outbound send blocked: {reason}"),
+        hint: Some(format!(
+            "Inspect GET /v1/deliverability/stats and resume via POST /v1/deliverability/domains/{domain}/resume once remediated."
+        )),
+    }
+}
+
 /// Outbound policy enforcing a per-domain daily send cap (`daily_send_limit_per_domain`).
 ///
 /// Disabled when `daily_send_limit_per_domain == 0`.
@@ -583,6 +803,7 @@ pub struct DomainQuotaPolicy {
     store: Arc<dyn MailStore>,
     default_domain: String,
     daily_send_limit_per_domain: u64,
+    tracker: Arc<DomainQuotaTracker>,
 }
 
 impl DomainQuotaPolicy {
@@ -595,6 +816,7 @@ impl DomainQuotaPolicy {
             store,
             default_domain: normalize_deliverability_domain(&default_domain.into()),
             daily_send_limit_per_domain,
+            tracker: Arc::new(DomainQuotaTracker::default()),
         }
     }
 
@@ -604,6 +826,28 @@ impl DomainQuotaPolicy {
             config.default_domain.clone(),
             config.daily_send_limit_per_domain,
         )
+    }
+
+    fn in_flight_for_domain(&self, domain: &str, now_ms: i64) -> u64 {
+        self.tracker.in_flight(domain, utc_day_start_ms(now_ms))
+    }
+
+    /// Evaluate quota using an already-computed `daily_sent` count (read-only, no reservation).
+    fn evaluate_with_daily_sent(
+        &self,
+        domain: &str,
+        daily_sent: u64,
+        now_ms: i64,
+    ) -> OutboundDecision {
+        if self.daily_send_limit_per_domain == 0 || domain.is_empty() {
+            return OutboundDecision::Allow;
+        }
+        let effective_sent = daily_sent.saturating_add(self.in_flight_for_domain(domain, now_ms));
+        if effective_sent >= self.daily_send_limit_per_domain {
+            quota_denied_decision(domain, effective_sent, self.daily_send_limit_per_domain)
+        } else {
+            OutboundDecision::Allow
+        }
     }
 }
 
@@ -625,21 +869,7 @@ impl OutboundPolicy for DomainQuotaPolicy {
             .count_deliverability_events(&domain, utc_day_start_ms(now_ms))
             .await?;
 
-        if counts.sent >= self.daily_send_limit_per_domain {
-            return Ok(OutboundDecision::Deny {
-                code: "daily_send_limit_exceeded".to_string(),
-                reason: format!(
-                    "Outbound send blocked: domain '{domain}' reached daily send limit ({}/{})",
-                    counts.sent, self.daily_send_limit_per_domain
-                ),
-                hint: Some(
-                    "Wait until the next UTC day or increase NOGML_DAILY_SEND_LIMIT_PER_DOMAIN."
-                        .to_string(),
-                ),
-            });
-        }
-
-        Ok(OutboundDecision::Allow)
+        Ok(self.evaluate_with_daily_sent(&domain, counts.sent, now_ms))
     }
 
     fn policy_checks(&self, _check: &OutboundCheck) -> Vec<PolicyCheck> {
@@ -705,16 +935,10 @@ impl OutboundPolicy for DeliverabilityCircuitBreakerPolicy {
             compute_domain_stats(self.store.as_ref(), &domain, self.thresholds, now_ms).await?;
 
         if stats.circuit_breaker.tripped {
-            let reason = stats.circuit_breaker.reason.unwrap_or_else(|| {
-                format!("Outbound send blocked: circuit breaker is open for domain '{domain}'")
-            });
-            return Ok(OutboundDecision::Deny {
-                code: "deliverability_circuit_open".to_string(),
-                reason: format!("Outbound send blocked: {reason}"),
-                hint: Some(format!(
-                    "Inspect GET /v1/deliverability/stats and resume via POST /v1/deliverability/domains/{domain}/resume once remediated."
-                )),
-            });
+            return Ok(circuit_breaker_denied_decision(
+                &domain,
+                &stats.circuit_breaker,
+            ));
         }
 
         Ok(OutboundDecision::Allow)
@@ -756,6 +980,82 @@ impl DeliverabilityPolicy {
             circuit_breaker: DeliverabilityCircuitBreakerPolicy::from_config(config, store.clone()),
             quota: DomainQuotaPolicy::from_config(config, store),
         }
+    }
+
+    /// Evaluate suppression, circuit breaker, and daily send quota, atomically reserving one
+    /// per-domain daily quota slot when `daily_send_limit_per_domain > 0` and the send is allowed.
+    ///
+    /// Keep the returned [`DomainQuotaGuard`] alive until `record_outbound_sent` has persisted
+    /// the `sent` event (or drop it on transport failure to immediately release the slot).
+    pub async fn evaluate_and_reserve(
+        &self,
+        check: &OutboundCheck,
+    ) -> AppResult<(OutboundDecision, Option<DomainQuotaGuard>)> {
+        let d = self.suppression.evaluate(check).await?;
+        if matches!(d, OutboundDecision::Deny { .. }) {
+            return Ok((d, None));
+        }
+
+        let domain = resolve_sender_domain(&check.from, &self.circuit_breaker.default_domain);
+        if domain.is_empty() {
+            return Ok((OutboundDecision::Allow, None));
+        }
+
+        let limit = self.quota.daily_send_limit_per_domain;
+        if limit == 0 {
+            let now_ms = Utc::now().timestamp_millis();
+            let stats = compute_domain_stats(
+                self.circuit_breaker.store.as_ref(),
+                &domain,
+                self.circuit_breaker.thresholds,
+                now_ms,
+            )
+            .await?;
+            if stats.circuit_breaker.tripped {
+                return Ok((
+                    circuit_breaker_denied_decision(&domain, &stats.circuit_breaker),
+                    None,
+                ));
+            }
+            return Ok((OutboundDecision::Allow, None));
+        }
+
+        let slot = self.quota.tracker.slot(&domain);
+        let _check_guard = slot.check_lock.lock().await;
+
+        let now_ms = Utc::now().timestamp_millis();
+        let day_start = utc_day_start_ms(now_ms);
+        let stats = compute_domain_stats(
+            self.circuit_breaker.store.as_ref(),
+            &domain,
+            self.circuit_breaker.thresholds,
+            now_ms,
+        )
+        .await?;
+        if stats.circuit_breaker.tripped {
+            return Ok((
+                circuit_breaker_denied_decision(&domain, &stats.circuit_breaker),
+                None,
+            ));
+        }
+
+        let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.day_start_ms != day_start {
+            state.day_start_ms = day_start;
+            state.in_flight = 0;
+        }
+        let effective_sent = stats.daily_sent.saturating_add(state.in_flight);
+        if effective_sent >= limit {
+            return Ok((quota_denied_decision(&domain, effective_sent, limit), None));
+        }
+        state.in_flight = state.in_flight.saturating_add(1);
+        drop(state);
+        drop(_check_guard);
+
+        Ok((
+            OutboundDecision::Allow,
+            Some(DomainQuotaGuard::new(slot, day_start)),
+        ))
     }
 
     /// Evaluate live async dry-run checks against suppression list, circuit breaker, and daily quota.
@@ -814,19 +1114,22 @@ impl DeliverabilityPolicy {
             });
 
             if self.quota.daily_send_limit_per_domain > 0 {
-                let within_quota = stats.daily_sent < self.quota.daily_send_limit_per_domain;
+                let effective_sent = stats
+                    .daily_sent
+                    .saturating_add(self.quota.in_flight_for_domain(&domain, now_ms));
+                let within_quota = effective_sent < self.quota.daily_send_limit_per_domain;
                 checks.push(PolicyCheck {
                     rule: "domain_daily_send_limit".to_string(),
                     passed: within_quota,
                     detail: if within_quota {
                         format!(
                             "Domain '{domain}' daily send usage {}/{}",
-                            stats.daily_sent, self.quota.daily_send_limit_per_domain
+                            effective_sent, self.quota.daily_send_limit_per_domain
                         )
                     } else {
                         format!(
                             "Domain '{domain}' reached daily send limit ({}/{})",
-                            stats.daily_sent, self.quota.daily_send_limit_per_domain
+                            effective_sent, self.quota.daily_send_limit_per_domain
                         )
                     },
                 });
@@ -845,12 +1148,30 @@ impl OutboundPolicy for DeliverabilityPolicy {
             return Ok(d);
         }
 
-        let d = self.circuit_breaker.evaluate(check).await?;
-        if matches!(d, OutboundDecision::Deny { .. }) {
-            return Ok(d);
+        let domain = resolve_sender_domain(&check.from, &self.circuit_breaker.default_domain);
+        if domain.is_empty() {
+            return Ok(OutboundDecision::Allow);
         }
 
-        self.quota.evaluate(check).await
+        let now_ms = Utc::now().timestamp_millis();
+        let stats = compute_domain_stats(
+            self.circuit_breaker.store.as_ref(),
+            &domain,
+            self.circuit_breaker.thresholds,
+            now_ms,
+        )
+        .await?;
+
+        if stats.circuit_breaker.tripped {
+            return Ok(circuit_breaker_denied_decision(
+                &domain,
+                &stats.circuit_breaker,
+            ));
+        }
+
+        Ok(self
+            .quota
+            .evaluate_with_daily_sent(&domain, stats.daily_sent, now_ms))
     }
 
     fn policy_checks(&self, check: &OutboundCheck) -> Vec<PolicyCheck> {
@@ -975,5 +1296,122 @@ mod tests {
             "Outbound send blocked: suppressed recipient(s): a@example.com, B@example.com",
         );
         assert_eq!(list, vec!["a@example.com", "b@example.com"]);
+    }
+
+    #[test]
+    fn lenient_webhook_address_parsing_handles_commas_parens_comments_and_fallback() {
+        assert_eq!(
+            extract_lenient_email_address("Acme, Inc. <Sender@Example.COM>").as_deref(),
+            Some("sender@example.com")
+        );
+        assert_eq!(
+            extract_lenient_email_address("Support (Billing) <support@example.com>").as_deref(),
+            Some("support@example.com")
+        );
+        assert_eq!(
+            extract_lenient_email_address("Support <support@example.com> (Billing Team)")
+                .as_deref(),
+            Some("support@example.com")
+        );
+        assert_eq!(
+            extract_lenient_email_address("sender@example.com (Acme, Inc.)").as_deref(),
+            Some("sender@example.com")
+        );
+        assert_eq!(
+            extract_lenient_email_address("A -> B <sender@example.com>").as_deref(),
+            Some("sender@example.com")
+        );
+        // Rejects malformed / non-email / trailing garbage
+        assert_eq!(extract_lenient_email_address("not-an-email"), None);
+        assert_eq!(extract_lenient_email_address("<>"), None);
+        assert_eq!(extract_lenient_email_address("user@example.com>"), None);
+        assert_eq!(
+            extract_lenient_email_address("Acme <user@example.com>>"),
+            None
+        );
+        assert_eq!(
+            validate_lenient_webhook_recipient("Acme, Inc. <Bounced@Example.com>").as_deref(),
+            Some("bounced@example.com")
+        );
+        assert_eq!(validate_lenient_webhook_recipient("not-an-email"), None);
+
+        // resolve_sender_domain never produces invalid domains with trailing `>`
+        assert_eq!(
+            resolve_sender_domain("Acme, Inc. <sender@acme.example>", "fallback.example"),
+            "acme.example"
+        );
+        assert_eq!(
+            resolve_sender_domain(
+                "Support (Billing) <support@acme.example>",
+                "fallback.example"
+            ),
+            "acme.example"
+        );
+        assert_eq!(
+            resolve_sender_domain("broken@invalid_domain>", "fallback.example"),
+            "fallback.example"
+        );
+        assert_eq!(
+            resolve_sender_domain("not-an-email", "fallback.example"),
+            "fallback.example"
+        );
+    }
+
+    #[tokio::test]
+    async fn deliverability_policy_evaluate_and_reserve_releases_on_drop_and_prevents_overshoot() {
+        let mut cfg = Config::for_test();
+        cfg.default_domain = "acme.example".to_string();
+        cfg.daily_send_limit_per_domain = 2;
+
+        let store: Arc<dyn MailStore> =
+            Arc::new(crate::storage::MemoryStore::new("sender@acme.example"));
+        // Seed 1 persisted sent event today (daily_sent == limit - 1).
+        store
+            .record_deliverability_event(NewDeliverabilityEvent {
+                domain: "acme.example".to_string(),
+                mailbox_id: Some("sender@acme.example".to_string()),
+                kind: DeliverabilityEventKind::Sent,
+                recipient: Some("first@partner.example".to_string()),
+                provider: Some("test".to_string()),
+                detail: None,
+                created_at_ms: None,
+            })
+            .await
+            .unwrap();
+
+        let policy = DeliverabilityPolicy::from_config(&cfg, store);
+        let check = OutboundCheck {
+            from: "sender@acme.example".to_string(),
+            to: vec!["ok@partner.example".to_string()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Quota test".to_string(),
+            text: Some("hi".to_string()),
+            html: None,
+            attachment_filenames: Vec::new(),
+            thread_id: None,
+            mailbox_id: Some("sender@acme.example".to_string()),
+            is_draft_send: false,
+            agent_policy: None,
+        };
+
+        // First reservation acquires the last remaining slot (1 persisted + 1 in-flight == 2).
+        let (d1, guard1) = policy.evaluate_and_reserve(&check).await.unwrap();
+        assert!(matches!(d1, OutboundDecision::Allow));
+        assert!(guard1.is_some());
+
+        // Second concurrent reservation while guard1 is held is denied!
+        let (d2, guard2) = policy.evaluate_and_reserve(&check).await.unwrap();
+        assert!(matches!(
+            d2,
+            OutboundDecision::Deny { ref code, .. } if code == "daily_send_limit_exceeded"
+        ));
+        assert!(guard2.is_none());
+
+        // Dropping guard1 (simulating transport failure) frees the slot immediately.
+        drop(guard1);
+        let (d3, guard3) = policy.evaluate_and_reserve(&check).await.unwrap();
+        assert!(matches!(d3, OutboundDecision::Allow));
+        assert!(guard3.is_some());
     }
 }

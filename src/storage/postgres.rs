@@ -75,7 +75,7 @@ pub(crate) const SCHEMA_ADVISORY_LOCK_KEY: i64 = 78_912_345_601;
 /// Bump this whenever `SCHEMA_SQL` adds or changes tables, columns, or indexes so existing
 /// databases apply the idempotent DDL once under the advisory lock and skip `SCHEMA_SQL` on
 /// subsequent startups (avoiding `ShareLock` deadlocks against concurrent DML).
-const CURRENT_SCHEMA_VERSION: i32 = 11;
+const CURRENT_SCHEMA_VERSION: i32 = 12;
 
 /// Default per-mailbox setting keys created by `ensure_mailbox_seeded`.
 const SEEDED_SETTING_KEYS: &[&str] = &["send_as", "vacation", "auto_forwarding", "imap", "pop"];
@@ -471,6 +471,8 @@ CREATE TABLE IF NOT EXISTS suppression_list (
     created_at_ms BIGINT NOT NULL,
     expires_at_ms BIGINT
 );
+CREATE INDEX IF NOT EXISTS idx_suppression_list_created
+    ON suppression_list (created_at_ms DESC, email ASC);
 CREATE INDEX IF NOT EXISTS idx_suppression_list_reason_created
     ON suppression_list (reason, created_at_ms DESC, email ASC);
 CREATE INDEX IF NOT EXISTS idx_suppression_list_expires
@@ -8610,7 +8612,7 @@ impl MailStore for PostgresStore {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| format!("%{}%", s.to_ascii_lowercase()));
+            .map(|s| format!("%{}%", escape_pg_like(&s.to_ascii_lowercase())));
         let reason = query.reason.map(|r| r.as_str().to_string());
         let source = query.source.map(|s| s.as_str().to_string());
 
@@ -8635,7 +8637,7 @@ impl MailStore for PostgresStore {
             params.push(Box::new(pattern));
             let p = params.len();
             clauses.push(format!(
-                "(LOWER(email) LIKE ${p} OR LOWER(COALESCE(detail, '')) LIKE ${p})"
+                "(LOWER(email) LIKE ${p} ESCAPE '\\' OR LOWER(COALESCE(detail, '')) LIKE ${p} ESCAPE '\\')"
             ));
         }
         let where_sql = if clauses.is_empty() {
@@ -8663,6 +8665,21 @@ impl MailStore for PostgresStore {
             out.push(suppression_from_row(row)?);
         }
         Ok(out)
+    }
+
+    async fn count_active_suppressions(&self, now_ms: i64) -> AppResult<u64> {
+        let conn = self.ready_conn().await?;
+        let count: i64 = conn
+            .query_one(
+                "SELECT COUNT(*)
+                 FROM suppression_list
+                 WHERE expires_at_ms IS NULL OR expires_at_ms > $1",
+                &[&now_ms],
+            )
+            .await
+            .map_err(pg_err)?
+            .get(0);
+        Ok(count.max(0) as u64)
     }
 
     async fn delete_suppression(&self, email: &str) -> AppResult<bool> {
@@ -9086,7 +9103,9 @@ mod tests {
 
     #[test]
     fn postgres_schema_version_11_includes_deliverability_tables_and_indexes() {
-        assert_eq!(CURRENT_SCHEMA_VERSION, 11);
+        const {
+            assert!(CURRENT_SCHEMA_VERSION >= 11);
+        }
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS suppression_list"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS deliverability_events"));
         assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS deliverability_domain_state"));
@@ -9112,5 +9131,12 @@ mod tests {
                 "Postgres SCHEMA_SQL missing expected deliverability DDL fragment: {col}"
             );
         }
+    }
+
+    #[test]
+    fn postgres_schema_version_12_includes_suppression_created_index() {
+        assert_eq!(CURRENT_SCHEMA_VERSION, 12);
+        assert!(SCHEMA_SQL.contains("CREATE INDEX IF NOT EXISTS idx_suppression_list_created"));
+        assert!(SCHEMA_SQL.contains("ON suppression_list (created_at_ms DESC, email ASC)"));
     }
 }

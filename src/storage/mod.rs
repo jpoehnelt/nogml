@@ -1249,7 +1249,8 @@ impl UserSettings {
     }
 }
 
-fn is_valid_bare_addr_spec(email: &str) -> bool {
+/// Validate a bare RFC 5322 `local@domain` email address (no display name or angle brackets).
+pub fn is_valid_bare_addr_spec(email: &str) -> bool {
     let mut parts = email.split('@');
     let Some(local) = parts.next() else {
         return false;
@@ -2006,6 +2007,7 @@ pub trait MailStore: Send + Sync {
         query: &SuppressionQuery,
         now_ms: i64,
     ) -> AppResult<Vec<SuppressionEntry>>;
+    async fn count_active_suppressions(&self, now_ms: i64) -> AppResult<u64>;
     async fn delete_suppression(&self, email: &str) -> AppResult<bool>;
 
     async fn record_deliverability_event(

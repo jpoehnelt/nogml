@@ -716,7 +716,9 @@ async fn execute_mailto_unsubscribe(
 
     validate_recipients_syntax(&resolved.to, &resolved.cc, &resolved.bcc)?;
 
-    let decision = state.evaluate_outbound_policy(&policy_check).await?;
+    let (decision, quota_guard) = state
+        .evaluate_and_reserve_outbound_policy(&policy_check)
+        .await?;
 
     let rfc_message_id = format!("<{}@{}>", Uuid::new_v4(), state.config.default_domain);
     let raw_rfc2822 = build_outbound_rfc2822(&resolved, &rfc_message_id)?;
@@ -890,6 +892,7 @@ async fn execute_mailto_unsubscribe(
     state
         .record_outbound_sent(&stored.from_addr, &stored.to_addrs, &send_outcome.provider)
         .await;
+    drop(quota_guard);
 
     state.events.publish(
         source,

@@ -1286,8 +1286,10 @@ fn build_paths() -> Value {
             "get": {
                 "operationId": "listSuppressions",
                 "summary": "List email addresses on the outbound suppression list",
+                "description": "Requires a global operator admin token (mailbox-scoped admin tokens are rejected with 403 Forbidden).",
                 "tags": ["Deliverability"],
-                "x-required-scope": "read",
+                "x-required-scope": "admin",
+                "x-requires-global-admin": true,
                 "parameters": [
                     query_param("q", "Substring filter matched against email or detail.", json!({ "type": "string" })),
                     query_param("reason", "Filter by suppression reason.", json!({ "type": "string", "enum": ["hard_bounce", "complaint", "unsubscribe", "manual"] })),
@@ -1305,8 +1307,10 @@ fn build_paths() -> Value {
             "post": {
                 "operationId": "addSuppression",
                 "summary": "Add or update an email address on the outbound suppression list",
+                "description": "Requires a global operator admin token (mailbox-scoped admin tokens are rejected with 403 Forbidden).",
                 "tags": ["Deliverability"],
                 "x-required-scope": "admin",
+                "x-requires-global-admin": true,
                 "parameters": [ref_param("Fields")],
                 "requestBody": json_request_body(
                     true,
@@ -1335,8 +1339,10 @@ fn build_paths() -> Value {
             "delete": {
                 "operationId": "deleteSuppression",
                 "summary": "Remove an email address from the outbound suppression list",
+                "description": "Requires a global operator admin token (mailbox-scoped admin tokens are rejected with 403 Forbidden).",
                 "tags": ["Deliverability"],
                 "x-required-scope": "admin",
+                "x-requires-global-admin": true,
                 "parameters": [
                     path_param("email", "Email address to remove from the suppression list."),
                     ref_param("Fields")
@@ -1364,6 +1370,7 @@ fn build_paths() -> Value {
             "get": {
                 "operationId": "getDeliverabilityStats",
                 "summary": "Inspect per-domain send volume, bounce/complaint rates, daily quotas, and circuit-breaker status",
+                "description": "Global admin tokens can inspect all domains and receive global suppression_count. Non-global-admin tokens are restricted to domains owned by their authorized mailboxes and receive responses without suppression_count.",
                 "tags": ["Deliverability"],
                 "x-required-scope": "read",
                 "parameters": [
@@ -1387,8 +1394,10 @@ fn build_paths() -> Value {
             "post": {
                 "operationId": "resumeDeliverabilityDomain",
                 "summary": "Reset and resume a tripped or paused sender domain circuit breaker",
+                "description": "Requires a global operator admin token (mailbox-scoped admin tokens are rejected with 403 Forbidden).",
                 "tags": ["Deliverability"],
                 "x-required-scope": "admin",
+                "x-requires-global-admin": true,
                 "parameters": [
                     path_param("domain", "Sender domain to resume (e.g. example.com)."),
                     ref_param("Fields")
@@ -1417,8 +1426,10 @@ fn build_paths() -> Value {
             "post": {
                 "operationId": "pauseDeliverabilityDomain",
                 "summary": "Manually pause outbound sending for a sender domain",
+                "description": "Requires a global operator admin token (mailbox-scoped admin tokens are rejected with 403 Forbidden).",
                 "tags": ["Deliverability"],
                 "x-required-scope": "admin",
+                "x-requires-global-admin": true,
                 "parameters": [
                     path_param("domain", "Sender domain to pause (e.g. example.com)."),
                     ref_param("Fields")
@@ -1619,9 +1630,19 @@ fn build_paths() -> Value {
     Value::Object(paths)
 }
 
+fn is_non_mailbox_scoped_openapi_path(path: &str) -> bool {
+    path == "/v1/suppression"
+        || path.starts_with("/v1/suppression/")
+        || path == "/v1/deliverability"
+        || path.starts_with("/v1/deliverability/")
+}
+
 fn attach_mailbox_header_parameter(paths: &mut Map<String, Value>) {
     let mailbox_ref = ref_param("MailboxHeader");
-    for path_item in paths.values_mut() {
+    for (path, path_item) in paths.iter_mut() {
+        if is_non_mailbox_scoped_openapi_path(path) {
+            continue;
+        }
         let Some(item_obj) = path_item.as_object_mut() else {
             continue;
         };
@@ -2569,7 +2590,7 @@ fn build_schemas() -> Value {
         "DeliverabilityStatsResponse".to_string(),
         json!({
             "type": "object",
-            "required": ["config", "suppression_count", "domains"],
+            "required": ["config", "domains"],
             "properties": {
                 "config": {
                     "type": "object",
@@ -2588,7 +2609,10 @@ fn build_schemas() -> Value {
                         "window_secs": { "type": "integer" }
                     }
                 },
-                "suppression_count": { "type": "integer" },
+                "suppression_count": {
+                    "type": "integer",
+                    "description": "Active global suppression entry count (included only for global admin tokens)."
+                },
                 "domains": { "type": "array", "items": ref_schema("DomainDeliverabilityStats") }
             }
         }),
@@ -2847,18 +2871,47 @@ mod tests {
         assert_eq!(params["MailboxHeader"]["name"], "X-Nogml-Mailbox");
         assert_eq!(params["MailboxHeader"]["in"], "header");
 
-        // Every operation must reference the X-Nogml-Mailbox header parameter.
+        // Mailbox-scoped operations must reference X-Nogml-Mailbox; global deliverability and
+        // suppression operations must NOT attach the unused X-Nogml-Mailbox parameter.
         let mailbox_ref = ref_param("MailboxHeader");
         for (path, item) in spec["paths"].as_object().unwrap() {
             for (method, op) in item.as_object().unwrap() {
                 let op_params = op["parameters"]
                     .as_array()
                     .unwrap_or_else(|| panic!("missing parameters on {method} {path}"));
-                assert!(
-                    op_params.iter().any(|p| p == &mailbox_ref),
-                    "missing MailboxHeader param ref on {method} {path}"
-                );
+                let has_mailbox_hdr = op_params.iter().any(|p| p == &mailbox_ref);
+                if is_non_mailbox_scoped_openapi_path(path) {
+                    assert!(
+                        !has_mailbox_hdr,
+                        "unexpected unused MailboxHeader param ref on global endpoint {method} {path}"
+                    );
+                } else {
+                    assert!(
+                        has_mailbox_hdr,
+                        "missing MailboxHeader param ref on {method} {path}"
+                    );
+                }
             }
+        }
+
+        // Global-admin deliverability and suppression endpoints must document both
+        // x-required-scope=admin and x-requires-global-admin=true.
+        for (method, path) in [
+            ("get", "/v1/suppression"),
+            ("post", "/v1/suppression"),
+            ("delete", "/v1/suppression/{email}"),
+            ("post", "/v1/deliverability/domains/{domain}/resume"),
+            ("post", "/v1/deliverability/domains/{domain}/pause"),
+        ] {
+            let op = &spec["paths"][path][method];
+            assert_eq!(
+                op["x-required-scope"], "admin",
+                "expected admin scope on {method} {path}"
+            );
+            assert_eq!(
+                op["x-requires-global-admin"], true,
+                "expected x-requires-global-admin=true on {method} {path}"
+            );
         }
 
         // GET /v1/scheduled returns `scheduled_sends` (not `scheduled`).

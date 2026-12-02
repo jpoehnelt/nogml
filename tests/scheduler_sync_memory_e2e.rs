@@ -888,6 +888,9 @@ impl MailStore for FailingInsertStore {
     ) -> AppResult<Vec<nogml::storage::SuppressionEntry>> {
         self.inner.list_suppressions(query, now_ms).await
     }
+    async fn count_active_suppressions(&self, now_ms: i64) -> AppResult<u64> {
+        self.inner.count_active_suppressions(now_ms).await
+    }
     async fn delete_suppression(&self, email: &str) -> AppResult<bool> {
         self.inner.delete_suppression(email).await
     }

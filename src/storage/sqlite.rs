@@ -428,6 +428,8 @@ CREATE TABLE IF NOT EXISTS suppression_list (
     created_at_ms INTEGER NOT NULL,
     expires_at_ms INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_suppression_list_created
+    ON suppression_list (created_at_ms DESC, email ASC);
 CREATE INDEX IF NOT EXISTS idx_suppression_list_reason_created
     ON suppression_list (reason, created_at_ms DESC, email ASC);
 CREATE INDEX IF NOT EXISTS idx_suppression_list_expires
@@ -8694,7 +8696,7 @@ impl MailStore for SqliteStore {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| format!("%{}%", s.to_ascii_lowercase()));
+            .map(|s| format!("%{}%", escape_sql_like(&s.to_ascii_lowercase())));
         let reason = query.reason.map(|r| r.as_str().to_string());
         let source = query.source.map(|s| s.as_str().to_string());
         let include_expired = query.include_expired;
@@ -8723,7 +8725,7 @@ impl MailStore for SqliteStore {
                 param_values.push(SqlValue::Text(pattern));
                 let p2 = param_values.len();
                 clauses.push(format!(
-                    "(LOWER(email) LIKE ?{p1} OR LOWER(COALESCE(detail, '')) LIKE ?{p2})"
+                    "(LOWER(email) LIKE ?{p1} ESCAPE '\\' OR LOWER(COALESCE(detail, '')) LIKE ?{p2} ESCAPE '\\')"
                 ));
             }
             let where_sql = if clauses.is_empty() {
@@ -8752,6 +8754,22 @@ impl MailStore for SqliteStore {
                 out.push(row.map_err(sql_err)??);
             }
             Ok(out)
+        })
+        .await
+    }
+
+    async fn count_active_suppressions(&self, now_ms: i64) -> AppResult<u64> {
+        self.run_blocking(move |conn, _mb| {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*)
+                     FROM suppression_list
+                     WHERE expires_at_ms IS NULL OR expires_at_ms > ?1",
+                    params![now_ms],
+                    |r| r.get(0),
+                )
+                .map_err(sql_err)?;
+            Ok(count.max(0) as u64)
         })
         .await
     }
@@ -10154,5 +10172,118 @@ mod tests {
             assert_eq!(lbl.threads_total, single.threads_total);
             assert_eq!(lbl.threads_unread, single.threads_unread);
         }
+    }
+
+    #[tokio::test]
+    async fn suppression_list_uses_created_index_without_temp_btree_and_escapes_like_wildcards() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("suppression_plan.db");
+        let store = SqliteStore::open(&db_path, "agent@example.com").unwrap();
+        let now_ms = 1_750_000_000_000i64;
+
+        // Seed rows including literal `%` and `_` in email/detail.
+        store
+            .upsert_suppression(NewSuppressionInput {
+                email: "alpha_1@example.com".to_string(),
+                reason: SuppressionReason::HardBounce,
+                source: SuppressionSource::SesSns,
+                detail: Some("100% hard bounce".to_string()),
+                created_at_ms: Some(now_ms - 3_000),
+                expires_at_ms: None,
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_suppression(NewSuppressionInput {
+                email: "alphax1@example.com".to_string(),
+                reason: SuppressionReason::HardBounce,
+                source: SuppressionSource::SesSns,
+                detail: Some("500 bounce".to_string()),
+                created_at_ms: Some(now_ms - 2_000),
+                expires_at_ms: None,
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_suppression(NewSuppressionInput {
+                email: "expired@example.com".to_string(),
+                reason: SuppressionReason::Manual,
+                source: SuppressionSource::Manual,
+                detail: Some("expired entry".to_string()),
+                created_at_ms: Some(now_ms - 1_000),
+                expires_at_ms: Some(now_ms - 10),
+            })
+            .await
+            .unwrap();
+
+        // count_active_suppressions counts only non-expired rows via COUNT(*).
+        assert_eq!(store.count_active_suppressions(now_ms).await.unwrap(), 2);
+
+        // LIKE wildcard escaping: `%` matches only literal `%` in detail, not all rows.
+        let pct_rows = store
+            .list_suppressions(
+                &SuppressionQuery {
+                    q: Some("%".to_string()),
+                    include_expired: false,
+                    limit: 50,
+                    ..Default::default()
+                },
+                now_ms,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pct_rows.len(), 1);
+        assert_eq!(pct_rows[0].email, "alpha_1@example.com");
+
+        // LIKE wildcard escaping: `_1` matches only literal `_1`, not `x1`.
+        let underscore_rows = store
+            .list_suppressions(
+                &SuppressionQuery {
+                    q: Some("_1".to_string()),
+                    include_expired: false,
+                    limit: 50,
+                    ..Default::default()
+                },
+                now_ms,
+            )
+            .await
+            .unwrap();
+        assert_eq!(underscore_rows.len(), 1);
+        assert_eq!(underscore_rows[0].email, "alpha_1@example.com");
+
+        // EXPLAIN QUERY PLAN verifies default list_suppressions uses idx_suppression_list_created
+        // with zero temp B-tree.
+        let plan_lines: Vec<String> = store
+            .run_blocking(move |conn, _mb| {
+                let mut stmt = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN
+                         SELECT email, reason, source, detail, created_at_ms, expires_at_ms
+                         FROM suppression_list
+                         WHERE (expires_at_ms IS NULL OR expires_at_ms > ?1)
+                         ORDER BY created_at_ms DESC, email ASC
+                         LIMIT ?2",
+                    )
+                    .map_err(sql_err)?;
+                let rows = stmt
+                    .query_map(params![now_ms, 100i64], |r| r.get::<_, String>(3))
+                    .map_err(sql_err)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(sql_err)?);
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap();
+        let joined = plan_lines.join(" | ");
+        assert!(
+            joined.contains("idx_suppression_list_created"),
+            "expected idx_suppression_list_created in query plan, got: {joined}"
+        );
+        assert!(
+            !joined.to_ascii_uppercase().contains("TEMP B-TREE"),
+            "unexpected TEMP B-TREE in suppression_list query plan: {joined}"
+        );
     }
 }

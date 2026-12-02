@@ -1245,6 +1245,9 @@ impl MailStore for TestMailStore {
     ) -> AppResult<Vec<crate::storage::SuppressionEntry>> {
         Ok(Vec::new())
     }
+    async fn count_active_suppressions(&self, _now_ms: i64) -> AppResult<u64> {
+        Ok(0)
+    }
     async fn delete_suppression(&self, _email: &str) -> AppResult<bool> {
         Ok(false)
     }
@@ -1802,9 +1805,33 @@ fn runtime_schema_and_sync_trigger_helpers() {
     let all = runtime_schema(None);
     assert_eq!(all["service"], "nogml");
     assert!(all["commands"]["mail.send"].is_object());
+    assert!(all["commands"]["mail.suppression"].is_object());
+    assert!(all["commands"]["mail.deliverability"].is_object());
+    let endpoints = all["endpoints"].as_array().expect("endpoints array");
+    for expected in [
+        "GET /v1/suppression",
+        "POST /v1/suppression",
+        "DELETE /v1/suppression/{email}",
+        "GET /v1/deliverability/stats",
+        "POST /v1/deliverability/domains/{domain}/resume",
+        "POST /v1/deliverability/domains/{domain}/pause",
+    ] {
+        assert!(
+            endpoints.iter().any(|e| e.as_str() == Some(expected)),
+            "runtime_schema() missing endpoint: {expected}"
+        );
+    }
 
     let single = runtime_schema(Some("send"));
     assert_eq!(single["command"], "mail.send");
+    assert_eq!(
+        runtime_schema(Some("suppression"))["command"],
+        "mail.suppression"
+    );
+    assert_eq!(
+        runtime_schema(Some("deliverability"))["command"],
+        "mail.deliverability"
+    );
 
     let opts = parse_sync_trigger(SyncTriggerRequest {
         mode: Some("full".to_string()),
