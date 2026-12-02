@@ -444,13 +444,22 @@ pub async fn execute_send_email_with_context(
         is_draft_send: false,
         agent_policy,
     };
-    let decision = state.evaluate_outbound_policy(&policy_check).await?;
+    let now_ms = Utc::now().timestamp_millis();
+    let is_scheduled_future = req
+        .send_at
+        .is_some_and(|send_at| truncate_to_millis(send_at).timestamp_millis() > now_ms);
+    let (decision, quota_guard) = if is_scheduled_future {
+        (state.evaluate_outbound_policy(&policy_check).await?, None)
+    } else {
+        state
+            .evaluate_and_reserve_outbound_policy(&policy_check)
+            .await?
+    };
 
     let rfc_message_id = format!("<{}@{}>", Uuid::new_v4(), state.config.default_domain);
     let raw_rfc2822 = build_outbound_rfc2822(&resolved, &rfc_message_id)?;
     let text_body = resolved.text.clone().unwrap_or_default();
     let snippet = generate_snippet(&text_body, resolved.html.as_deref());
-    let now_ms = Utc::now().timestamp_millis();
 
     match decision {
         OutboundDecision::Deny { code, reason, hint } => {
@@ -740,6 +749,7 @@ pub async fn execute_send_email_with_context(
     state
         .record_outbound_sent(&stored.from_addr, &stored.to_addrs, &send_outcome.provider)
         .await;
+    drop(quota_guard);
 
     state.events.publish(
         source,
@@ -1106,7 +1116,9 @@ pub async fn execute_send_draft_with_context(
         is_draft_send: true,
         agent_policy,
     };
-    let decision = state.evaluate_outbound_policy(&policy_check).await?;
+    let (decision, quota_guard) = state
+        .evaluate_and_reserve_outbound_policy(&policy_check)
+        .await?;
     match decision {
         OutboundDecision::Deny { code, reason, hint } => {
             state
@@ -1318,6 +1330,7 @@ pub async fn execute_send_draft_with_context(
     state
         .record_outbound_sent(&stored.from_addr, &stored.to_addrs, &send_outcome.provider)
         .await;
+    drop(quota_guard);
 
     state.events.publish(
         source,
@@ -2459,13 +2472,16 @@ pub async fn execute_approve_approval(
         is_draft_send: approval.draft_id.is_some(),
         agent_policy: None,
     };
-    if let Err(err) = state
+    let quota_guard = match state
         .evaluate_approval_dispatch_policies(&policy_check)
         .await
     {
-        let _ = state.store.release_claimed_approval(id).await;
-        return Err(err);
-    }
+        Ok(guard) => guard,
+        Err(err) => {
+            let _ = state.store.release_claimed_approval(id).await;
+            return Err(err);
+        }
+    };
     let idempotency_key = format!("approval-{id}");
     let send_outcome = match state.transport.send(outbound, Some(&idempotency_key)).await {
         Ok(outcome) => outcome,
@@ -2582,6 +2598,7 @@ pub async fn execute_approve_approval(
     state
         .record_outbound_sent(&stored.from_addr, &stored.to_addrs, &send_outcome.provider)
         .await;
+    drop(quota_guard);
     state.events.publish(
         source,
         MailEvent::MessageSent {
@@ -5280,8 +5297,12 @@ struct PauseDeliverabilityRequest {
 
 async fn list_suppressions_handler(
     MailboxState(state): MailboxState,
+    principal: Option<Extension<Principal>>,
     Query(params): Query<ListSuppressionsParams>,
 ) -> Result<Json<Value>, AiError> {
+    if let Some(Extension(ref p)) = principal {
+        p.require_global_admin()?;
+    }
     let reason = match params
         .reason
         .as_deref()
@@ -5443,8 +5464,48 @@ async fn delete_suppression_handler(
     Ok(Json(project_fields(body, query.fields.as_deref())?))
 }
 
+async fn authorized_deliverability_domains_for_principal(
+    store: &dyn crate::storage::MailStore,
+    principal: &Principal,
+) -> AppResult<HashSet<String>> {
+    let mut mailboxes = HashSet::new();
+    let primary = crate::config::normalize_mailbox_id(&principal.mailbox_id);
+    if !primary.is_empty() {
+        mailboxes.insert(primary);
+    }
+    for mb in &principal.shared_mailboxes {
+        let norm = crate::config::normalize_mailbox_id(mb);
+        if !norm.is_empty() {
+            mailboxes.insert(norm);
+        }
+    }
+
+    let mut allowed_domains = HashSet::new();
+    for mb in &mailboxes {
+        for record in store.list_domains(Some(mb)).await? {
+            let norm = crate::deliverability::normalize_deliverability_domain(&record.domain);
+            if !norm.is_empty() {
+                allowed_domains.insert(norm);
+            }
+        }
+        let mb_domain = crate::deliverability::normalize_deliverability_domain(
+            &crate::storage::extract_email_domain(mb),
+        );
+        if !mb_domain.is_empty() && !allowed_domains.contains(&mb_domain) {
+            match store.get_domain(&mb_domain).await? {
+                Some(record) if !principal.can_access_mailbox(&record.mailbox_id) => {}
+                _ => {
+                    allowed_domains.insert(mb_domain);
+                }
+            }
+        }
+    }
+    Ok(allowed_domains)
+}
+
 async fn get_deliverability_stats_handler(
     MailboxState(state): MailboxState,
+    principal: Option<Extension<Principal>>,
     Query(params): Query<DeliverabilityStatsParams>,
 ) -> Result<Json<Value>, AiError> {
     let mut thresholds =
@@ -5460,11 +5521,34 @@ async fn get_deliverability_stats_handler(
         thresholds.window_secs = ws;
     }
 
+    let is_global_admin = principal
+        .as_ref()
+        .is_none_or(|Extension(p)| p.is_global_admin());
+    let authorized_domains = if is_global_admin {
+        None
+    } else if let Some(Extension(ref p)) = principal {
+        Some(authorized_deliverability_domains_for_principal(state.store.as_ref(), p).await?)
+    } else {
+        None
+    };
+
     let now_ms = Utc::now().timestamp_millis();
     let domain_names: Vec<String> = if let Some(ref raw_domain) = params.domain {
-        vec![crate::storage::validate_deliverability_domain(raw_domain)?]
+        let requested = crate::storage::validate_deliverability_domain(raw_domain)?;
+        if let Some(ref allowed) = authorized_domains
+            && !allowed.contains(&requested)
+        {
+            return Err(
+                AppError::Forbidden(format!("Access denied for domain '{requested}'")).into(),
+            );
+        }
+        vec![requested]
     } else {
-        state.store.list_deliverability_domains().await?
+        let mut names = state.store.list_deliverability_domains().await?;
+        if let Some(ref allowed) = authorized_domains {
+            names.retain(|d| allowed.contains(d));
+        }
+        names
     };
 
     let mut domains = Vec::with_capacity(domain_names.len());
@@ -5479,20 +5563,15 @@ async fn get_deliverability_stats_handler(
         domains.push(stats);
     }
 
-    let active_suppressions = state
-        .store
-        .list_suppressions(
-            &crate::storage::SuppressionQuery {
-                limit: crate::storage::MAX_SQL_LIMIT,
-                ..Default::default()
-            },
-            now_ms,
-        )
-        .await?;
+    let suppression_count = if is_global_admin {
+        Some(state.store.count_active_suppressions(now_ms).await?)
+    } else {
+        None
+    };
 
     let resp = crate::deliverability::DeliverabilityStatsResponse {
         config: thresholds,
-        suppression_count: active_suppressions.len(),
+        suppression_count,
         domains,
     };
     let body = serde_json::to_value(resp).map_err(AppError::from)?;

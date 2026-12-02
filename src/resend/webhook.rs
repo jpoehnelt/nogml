@@ -756,9 +756,22 @@ async fn record_resend_deliverability(
     }
 
     let mut recipients: Vec<String> = Vec::new();
+    let mut seen_recipients: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut truncated = false;
+    let max_recipients = crate::deliverability::MAX_WEBHOOK_DELIVERABILITY_RECIPIENTS;
     for raw in &event.data.to {
-        let email = crate::storage::normalize_contact_email(raw);
-        if !email.is_empty() && !recipients.contains(&email) {
+        let Some(email) = crate::deliverability::validate_lenient_webhook_recipient(raw) else {
+            tracing::warn!(
+                raw_recipient = %raw,
+                "Skipping invalid Resend webhook recipient address"
+            );
+            continue;
+        };
+        if seen_recipients.insert(email.clone()) {
+            if recipients.len() >= max_recipients {
+                truncated = true;
+                break;
+            }
             recipients.push(email);
         }
     }
@@ -766,11 +779,27 @@ async fn record_resend_deliverability(
         && let Some(msg) = matched_msg
     {
         for raw in &msg.to_addrs {
-            let email = crate::storage::normalize_contact_email(raw);
-            if !email.is_empty() && !recipients.contains(&email) {
+            let Some(email) = crate::deliverability::validate_lenient_webhook_recipient(raw) else {
+                tracing::warn!(
+                    raw_recipient = %raw,
+                    "Skipping invalid stored recipient address during Resend webhook processing"
+                );
+                continue;
+            };
+            if seen_recipients.insert(email.clone()) {
+                if recipients.len() >= max_recipients {
+                    truncated = true;
+                    break;
+                }
                 recipients.push(email);
             }
         }
+    }
+    if truncated {
+        tracing::warn!(
+            limit = max_recipients,
+            "Truncated Resend webhook recipients to per-webhook cap"
+        );
     }
 
     // If neither the webhook payload nor a local stored message provides recipients,
@@ -844,7 +873,7 @@ async fn record_resend_deliverability(
     } else {
         for email in recipients {
             if status == "complained" {
-                if let Ok(entry) = state
+                let entry = state
                     .store
                     .upsert_suppression(crate::storage::NewSuppressionInput {
                         email: email.clone(),
@@ -854,11 +883,9 @@ async fn record_resend_deliverability(
                         created_at_ms: Some(ts_ms),
                         expires_at_ms: None,
                     })
-                    .await
-                {
-                    suppressed.push(entry.email);
-                    state.metrics.inc_suppression_added();
-                }
+                    .await?;
+                suppressed.push(entry.email);
+                state.metrics.inc_suppression_added();
                 if !domain.is_empty() {
                     state
                         .store
@@ -893,7 +920,7 @@ async fn record_resend_deliverability(
                     events_recorded += 1;
                 }
             } else {
-                if let Ok(entry) = state
+                let entry = state
                     .store
                     .upsert_suppression(crate::storage::NewSuppressionInput {
                         email: email.clone(),
@@ -903,11 +930,9 @@ async fn record_resend_deliverability(
                         created_at_ms: Some(ts_ms),
                         expires_at_ms: None,
                     })
-                    .await
-                {
-                    suppressed.push(entry.email);
-                    state.metrics.inc_suppression_added();
-                }
+                    .await?;
+                suppressed.push(entry.email);
+                state.metrics.inc_suppression_added();
                 if !domain.is_empty() {
                     state
                         .store
@@ -1093,6 +1118,8 @@ mod tests {
     struct MockStore {
         messages: Arc<Mutex<Vec<StoredMessage>>>,
         next_id: Arc<Mutex<u64>>,
+        fail_upsert_suppression: Arc<std::sync::atomic::AtomicBool>,
+        count_deliverability_calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl MockStore {
@@ -1715,6 +1742,14 @@ mod tests {
             &self,
             input: crate::storage::NewSuppressionInput,
         ) -> AppResult<crate::storage::SuppressionEntry> {
+            if self
+                .fail_upsert_suppression
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(crate::error::AppError::Storage(
+                    "simulated suppression db error".to_string(),
+                ));
+            }
             let email = crate::storage::validate_and_normalize_suppression_email(&input.email)?;
             Ok(crate::storage::SuppressionEntry {
                 email,
@@ -1748,6 +1783,9 @@ mod tests {
         ) -> AppResult<Vec<crate::storage::SuppressionEntry>> {
             Ok(Vec::new())
         }
+        async fn count_active_suppressions(&self, _now_ms: i64) -> AppResult<u64> {
+            Ok(0)
+        }
         async fn delete_suppression(&self, _email: &str) -> AppResult<bool> {
             Ok(false)
         }
@@ -1774,6 +1812,8 @@ mod tests {
             domain: &str,
             _since_ms: i64,
         ) -> AppResult<crate::storage::DeliverabilityCounts> {
+            self.count_deliverability_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(crate::storage::DeliverabilityCounts {
                 domain: domain.to_string(),
                 ..Default::default()
@@ -2464,5 +2504,168 @@ mod tests {
             }
             other => panic!("expected Stored mutated, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn webhook_suppression_storage_errors_propagate_and_evict_replay_cache() {
+        let store = MockStore::default();
+        store
+            .fail_upsert_suppression
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let mut cfg = Config::for_test();
+        cfg.user_email = "sender@acme.example".to_string();
+        cfg.default_domain = "acme.example".to_string();
+        cfg.resend_webhook_secret = Some(WEBHOOK_SECRET.to_string());
+        cfg.ses_webhook_secret = Some("ses-secret".to_string());
+        let resend = Arc::new(HttpResendClient::new("http://127.0.0.1:9", None));
+        let state = AppState::with_backends(cfg, Arc::new(store.clone()), resend);
+        let app = crate::server::build_router(state);
+
+        // 1. Resend bounce webhook propagates DB failure (500) and evicts svix_id.
+        let resend_body = json!({
+            "type": "email.bounced",
+            "created_at": Utc::now().to_rfc3339(),
+            "data": {
+                "email_id": "re_err_1",
+                "from": "sender@acme.example",
+                "to": ["victim@partner.example"],
+                "bounce": { "type": "Permanent", "message": "550 user unknown" }
+            }
+        })
+        .to_string();
+        let ts = Utc::now().timestamp();
+        let sig = crate::resend::svix::sign_svix_payload(
+            "svix_db_err_1",
+            ts,
+            resend_body.as_bytes(),
+            WEBHOOK_SECRET,
+        )
+        .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/webhooks/resend")
+                    .header("content-type", "application/json")
+                    .header("svix-id", "svix_db_err_1")
+                    .header("svix-timestamp", ts.to_string())
+                    .header("svix-signature", sig.clone())
+                    .body(Body::from(resend_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // 2. SES bounce webhook also propagates DB failure (500) and evicts sns MessageId.
+        let ses_body = json!({
+            "Type": "Notification",
+            "MessageId": "sns_db_err_1",
+            "TopicArn": "arn:aws:sns:us-east-1:123456789012:ses-events",
+            "Timestamp": Utc::now().to_rfc3339(),
+            "Message": json!({
+                "notificationType": "Bounce",
+                "bounce": {
+                    "bounceType": "Permanent",
+                    "bouncedRecipients": [{ "emailAddress": "victim@partner.example" }]
+                },
+                "mail": { "source": "sender@acme.example" }
+            })
+            .to_string(),
+        })
+        .to_string();
+        let ses_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/webhooks/ses")
+                    .header("content-type", "application/json")
+                    .header("x-ses-webhook-secret", "ses-secret")
+                    .body(Body::from(ses_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ses_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // 3. Once DB recovers, retrying the exact same svix_id and sns MessageId succeeds (200 OK).
+        store
+            .fail_upsert_suppression
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let resp_retry = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/webhooks/resend")
+                    .header("content-type", "application/json")
+                    .header("svix-id", "svix_db_err_1")
+                    .header("svix-timestamp", ts.to_string())
+                    .header("svix-signature", sig)
+                    .body(Body::from(resend_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_retry.status(), StatusCode::OK);
+
+        let ses_retry = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/webhooks/ses")
+                    .header("content-type", "application/json")
+                    .header("x-ses-webhook-secret", "ses-secret")
+                    .body(Body::from(ses_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ses_retry.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn deliverability_policy_evaluate_computes_domain_stats_once() {
+        use crate::ai::safety::{OutboundCheck, OutboundPolicy};
+
+        let store = MockStore::default();
+        let mut cfg = Config::for_test();
+        cfg.default_domain = "acme.example".to_string();
+        cfg.daily_send_limit_per_domain = 100;
+
+        let policy =
+            crate::deliverability::DeliverabilityPolicy::from_config(&cfg, Arc::new(store.clone()));
+        let check = OutboundCheck {
+            from: "sender@acme.example".to_string(),
+            to: vec!["ok@partner.example".to_string()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Single stats query".to_string(),
+            text: Some("hi".to_string()),
+            html: None,
+            attachment_filenames: Vec::new(),
+            thread_id: None,
+            mailbox_id: Some("sender@acme.example".to_string()),
+            is_draft_send: false,
+            agent_policy: None,
+        };
+
+        let decision = policy.evaluate(&check).await.unwrap();
+        assert!(matches!(
+            decision,
+            crate::ai::safety::OutboundDecision::Allow
+        ));
+        // Exactly 2 calls: 1 rolling window query + 1 daily window query inside compute_domain_stats
+        // (no duplicate daily query from DomainQuotaPolicy).
+        assert_eq!(
+            store
+                .count_deliverability_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
     }
 }

@@ -431,6 +431,43 @@ pub fn runtime_schema(command: Option<&str>) -> Value {
                 }
             }),
         );
+        obj.insert(
+            "mail.suppression".to_string(),
+            json!({
+                "endpoint": "GET /v1/suppression | POST /v1/suppression | DELETE /v1/suppression/{email}",
+                "description": "List, add, or remove global outbound suppression list entries (requires a global operator admin token).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "email": { "type": "string" },
+                        "q": { "type": "string" },
+                        "reason": { "type": "string", "enum": ["hard_bounce", "complaint", "unsubscribe", "manual"] },
+                        "source": { "type": "string", "enum": ["ses_sns", "resend", "manual"] },
+                        "detail": { "type": "string" },
+                        "expires_at": { "type": "string", "format": "date-time" },
+                        "expires_at_ms": { "type": "integer" },
+                        "include_expired": { "type": "boolean", "default": false },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 }
+                    }
+                }
+            }),
+        );
+        obj.insert(
+            "mail.deliverability".to_string(),
+            json!({
+                "endpoint": "GET /v1/deliverability/stats | POST /v1/deliverability/domains/{domain}/pause | POST /v1/deliverability/domains/{domain}/resume",
+                "description": "Inspect per-domain deliverability stats (tenant-scoped for non-global-admin callers) or pause/resume domain circuit breakers (global admin only).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "domain": { "type": "string" },
+                        "window_secs": { "type": "integer", "minimum": 1 },
+                        "reason": { "type": "string" },
+                        "fields": { "type": "string" }
+                    }
+                }
+            }),
+        );
     }
 
     if let Some(name) = command {
@@ -456,6 +493,8 @@ pub fn runtime_schema(command: Option<&str>) -> Value {
             "contacts" | "lookup_contact" | "list_vips" | "vips" => "mail.contacts",
             "rules" | "list_rules" | "create_rule" | "delete_rule" => "mail.rules",
             "approvals" | "approve" | "reject" => "mail.approvals",
+            "suppression" | "suppressions" => "mail.suppression",
+            "deliverability" | "deliverability_stats" => "mail.deliverability",
             "audit" | "audit_log" => "mail.audit",
             "watch" | "events" => "mail.watch",
             "sync" | "sync_gmail" => "sync.gmail",
@@ -521,6 +560,12 @@ pub fn runtime_schema(command: Option<&str>) -> Value {
             "PATCH /v1/rules/{id}",
             "DELETE /v1/rules/{id}",
             "POST /v1/rules/{id}/test",
+            "GET /v1/suppression",
+            "POST /v1/suppression",
+            "DELETE /v1/suppression/{email}",
+            "GET /v1/deliverability/stats",
+            "POST /v1/deliverability/domains/{domain}/resume",
+            "POST /v1/deliverability/domains/{domain}/pause",
             "GET /v1/audit",
             "GET /v1/labels",
             "GET /v1/search",

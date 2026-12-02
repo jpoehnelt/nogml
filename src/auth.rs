@@ -536,14 +536,14 @@ pub fn required_http_scope(method: &Method, path: &str) -> Option<AuthScope> {
         return Some(AuthScope::Admin);
     }
 
-    // Suppression mutations and deliverability circuit-breaker overrides require `Admin`
-    // because they protect shared sender reputation across all mailboxes.
-    if method != Method::GET
-        && method != Method::HEAD
-        && (normalized == "/v1/suppression"
-            || normalized.starts_with("/v1/suppression/")
-            || normalized == "/v1/deliverability"
-            || normalized.starts_with("/v1/deliverability/"))
+    // Suppression list reads/mutations and deliverability circuit-breaker overrides require `Admin`
+    // because they expose or mutate shared sender reputation state across all tenants.
+    if normalized == "/v1/suppression"
+        || normalized.starts_with("/v1/suppression/")
+        || (method != Method::GET
+            && method != Method::HEAD
+            && (normalized == "/v1/deliverability"
+                || normalized.starts_with("/v1/deliverability/")))
     {
         return Some(AuthScope::Admin);
     }
@@ -595,18 +595,21 @@ pub fn required_http_scope(method: &Method, path: &str) -> Option<AuthScope> {
     Some(AuthScope::Write)
 }
 
-/// Determine whether an HTTP `method` + `path` mutates global cross-tenant state and therefore
-/// requires a global operator token (`Principal::is_global_admin()`).
+/// Determine whether an HTTP `method` + `path` reads or mutates global cross-tenant state and
+/// therefore requires a global operator token (`Principal::is_global_admin()`).
 pub fn requires_global_admin_http(method: &Method, path: &str) -> bool {
-    if method == Method::OPTIONS || method == Method::GET || method == Method::HEAD {
+    if method == Method::OPTIONS {
         return false;
     }
     let trimmed = path.trim_end_matches('/');
     let normalized = if trimmed.is_empty() { "/" } else { trimmed };
-    normalized == "/v1/suppression"
-        || normalized.starts_with("/v1/suppression/")
-        || normalized == "/v1/deliverability"
-        || normalized.starts_with("/v1/deliverability/")
+    if normalized == "/v1/suppression" || normalized.starts_with("/v1/suppression/") {
+        return true;
+    }
+    if method == Method::GET || method == Method::HEAD {
+        return false;
+    }
+    normalized == "/v1/deliverability" || normalized.starts_with("/v1/deliverability/")
 }
 
 fn is_ai_v1_path(path: &str) -> bool {
@@ -1225,6 +1228,46 @@ mod tests {
             required_http_scope(&Method::POST, "/v1/messages/m1/unsubscribe"),
             None
         );
+        // Suppression reads and mutations require Admin + global admin.
+        assert_eq!(
+            required_http_scope(&Method::GET, "/v1/suppression"),
+            Some(AuthScope::Admin)
+        );
+        assert_eq!(
+            required_http_scope(&Method::POST, "/v1/suppression"),
+            Some(AuthScope::Admin)
+        );
+        assert_eq!(
+            required_http_scope(&Method::DELETE, "/v1/suppression/a@example.com"),
+            Some(AuthScope::Admin)
+        );
+        assert!(requires_global_admin_http(&Method::GET, "/v1/suppression"));
+        assert!(requires_global_admin_http(&Method::POST, "/v1/suppression"));
+        assert!(requires_global_admin_http(
+            &Method::DELETE,
+            "/v1/suppression/a@example.com"
+        ));
+        // Deliverability stats reads are tenant-scoped inside the handler (Read scope),
+        // whereas pause/resume mutations require global admin.
+        assert_eq!(
+            required_http_scope(&Method::GET, "/v1/deliverability/stats"),
+            Some(AuthScope::Read)
+        );
+        assert!(!requires_global_admin_http(
+            &Method::GET,
+            "/v1/deliverability/stats"
+        ));
+        assert_eq!(
+            required_http_scope(
+                &Method::POST,
+                "/v1/deliverability/domains/example.com/pause"
+            ),
+            Some(AuthScope::Admin)
+        );
+        assert!(requires_global_admin_http(
+            &Method::POST,
+            "/v1/deliverability/domains/example.com/pause"
+        ));
     }
 
     #[tokio::test]

@@ -629,7 +629,9 @@ async fn execute_gmail_send(
         is_draft_send,
         agent_policy,
     };
-    let decision = state.evaluate_outbound_policy(&policy_check).await?;
+    let (decision, quota_guard) = state
+        .evaluate_and_reserve_outbound_policy(&policy_check)
+        .await?;
     match decision {
         OutboundDecision::Allow => {}
         OutboundDecision::Deny { code, reason, hint } => {
@@ -732,6 +734,7 @@ async fn execute_gmail_send(
     state
         .record_outbound_sent(&stored.from_addr, &stored.to_addrs, &send_outcome.provider)
         .await;
+    drop(quota_guard);
 
     state.events.publish(
         EventSource::Api,

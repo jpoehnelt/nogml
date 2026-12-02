@@ -1038,6 +1038,9 @@ impl MailStore for MockStore {
     ) -> AppResult<Vec<crate::storage::SuppressionEntry>> {
         Ok(Vec::new())
     }
+    async fn count_active_suppressions(&self, _now_ms: i64) -> AppResult<u64> {
+        Ok(0)
+    }
     async fn delete_suppression(&self, _email: &str) -> AppResult<bool> {
         Ok(false)
     }

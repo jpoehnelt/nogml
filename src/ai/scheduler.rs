@@ -466,9 +466,12 @@ pub async fn process_due_scheduler_items(
             is_draft_send: false,
             agent_policy: None,
         };
-        match mb_state.evaluate_outbound_policy(&policy_check).await {
-            Ok(OutboundDecision::Allow) => {}
-            Ok(OutboundDecision::Deny { code, reason, .. }) => {
+        let quota_guard = match mb_state
+            .evaluate_and_reserve_outbound_policy(&policy_check)
+            .await
+        {
+            Ok((OutboundDecision::Allow, guard)) => guard,
+            Ok((OutboundDecision::Deny { code, reason, .. }, _)) => {
                 let err_msg = format!("Blocked by outbound policy ({code}): {reason}");
                 warn!(
                     mailbox_id = %current.mailbox_id,
@@ -493,7 +496,7 @@ pub async fn process_due_scheduler_items(
                 report.scheduled_failed += 1;
                 continue;
             }
-            Ok(OutboundDecision::HoldForApproval { reason }) => {
+            Ok((OutboundDecision::HoldForApproval { reason }, _)) => {
                 let err_msg = format!("Blocked by outbound policy (hold_for_approval): {reason}");
                 warn!(
                     mailbox_id = %current.mailbox_id,
@@ -517,7 +520,7 @@ pub async fn process_due_scheduler_items(
                 report.scheduled_failed += 1;
                 continue;
             }
-            Ok(OutboundDecision::DowngradeToDraft { reason }) => {
+            Ok((OutboundDecision::DowngradeToDraft { reason }, _)) => {
                 let err_msg = format!("Blocked by outbound policy (downgrade_to_draft): {reason}");
                 warn!(
                     mailbox_id = %current.mailbox_id,
@@ -566,7 +569,7 @@ pub async fn process_due_scheduler_items(
                 report.scheduled_failed += 1;
                 continue;
             }
-        }
+        };
 
         let mut outbound_owned = outbound.clone();
         let irt_lookup = outbound_owned
@@ -747,6 +750,7 @@ pub async fn process_due_scheduler_items(
         mb_state
             .record_outbound_sent(&stored.from_addr, &stored.to_addrs, &send_outcome.provider)
             .await;
+        drop(quota_guard);
 
         if let Err(err) = mb_state
             .store

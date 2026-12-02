@@ -123,6 +123,9 @@ pub struct AppState {
     shutdown_tx: Arc<watch::Sender<bool>>,
     /// Bounded expiring cache of seen Svix webhook IDs (`svix-id`) preventing replay attacks.
     pub svix_replay_cache: Arc<crate::resend::svix::SvixReplayCache>,
+    /// Bounded expiring cache of seen SES SNS `MessageId` values preventing bounce/complaint
+    /// retry double-counting.
+    pub ses_replay_cache: Arc<crate::resend::svix::SvixReplayCache>,
     /// Per-`(mailbox_id, scope, idempotency_key)` single-flight locks preventing concurrent double-sends.
     idempotency_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
     primary_mailbox_id: String,
@@ -261,6 +264,12 @@ impl AppState {
             shutdown,
             shutdown_tx: Arc::new(shutdown_tx),
             svix_replay_cache: Arc::new(crate::resend::svix::SvixReplayCache::new()),
+            ses_replay_cache: Arc::new(
+                crate::resend::svix::SvixReplayCache::with_ttl_and_capacity(
+                    std::time::Duration::from_secs(crate::transport::ses::SES_SNS_REPLAY_TTL_SECS),
+                    crate::transport::ses::SES_SNS_REPLAY_MAX_ENTRIES,
+                ),
+            ),
             idempotency_locks: Arc::new(StdMutex::new(HashMap::new())),
             primary_mailbox_id,
             base_blobs,
@@ -360,6 +369,12 @@ impl AppState {
             shutdown,
             shutdown_tx: Arc::new(shutdown_tx),
             svix_replay_cache: Arc::new(crate::resend::svix::SvixReplayCache::new()),
+            ses_replay_cache: Arc::new(
+                crate::resend::svix::SvixReplayCache::with_ttl_and_capacity(
+                    std::time::Duration::from_secs(crate::transport::ses::SES_SNS_REPLAY_TTL_SECS),
+                    crate::transport::ses::SES_SNS_REPLAY_MAX_ENTRIES,
+                ),
+            ),
             idempotency_locks: Arc::new(StdMutex::new(HashMap::new())),
             primary_mailbox_id,
             base_blobs,
@@ -385,54 +400,101 @@ impl AppState {
                 Err(err) => Err(err),
             },
         };
+        self.record_outbound_policy_metrics(&res);
+        res
+    }
+
+    /// Evaluate `self.outbound_policy` and `self.deliverability_policy`, atomically reserving a
+    /// per-domain daily send quota slot when the resulting decision is `Allow`.
+    ///
+    /// Keep the returned [`crate::deliverability::DomainQuotaGuard`] alive across
+    /// `transport.send()` and [`Self::record_outbound_sent`]; dropping it on transport failure
+    /// releases the slot immediately.
+    pub async fn evaluate_and_reserve_outbound_policy(
+        &self,
+        check: &crate::ai::safety::OutboundCheck,
+    ) -> AppResult<(
+        crate::ai::safety::OutboundDecision,
+        Option<crate::deliverability::DomainQuotaGuard>,
+    )> {
+        let primary = self.outbound_policy.evaluate(check).await;
+        let res: AppResult<(
+            crate::ai::safety::OutboundDecision,
+            Option<crate::deliverability::DomainQuotaGuard>,
+        )> = match primary {
+            Err(err) => Err(err),
+            Ok(deny @ crate::ai::safety::OutboundDecision::Deny { .. }) => Ok((deny, None)),
+            Ok(crate::ai::safety::OutboundDecision::Allow) => {
+                self.deliverability_policy.evaluate_and_reserve(check).await
+            }
+            Ok(other_decision) => match self.deliverability_policy.evaluate(check).await {
+                Ok(deny @ crate::ai::safety::OutboundDecision::Deny { .. }) => Ok((deny, None)),
+                Ok(_) => Ok((other_decision, None)),
+                Err(err) => Err(err),
+            },
+        };
         match &res {
+            Ok((decision, _)) => {
+                self.metrics.record_policy_decision(decision);
+                if let crate::ai::safety::OutboundDecision::Deny { code, .. } = decision {
+                    self.metrics.inc_deliverability_blocked(code);
+                }
+            }
+            Err(err) => self.record_outbound_policy_err_metrics(err),
+        }
+        res
+    }
+
+    fn record_outbound_policy_metrics(&self, res: &AppResult<crate::ai::safety::OutboundDecision>) {
+        match res {
             Ok(decision) => {
                 self.metrics.record_policy_decision(decision);
                 if let crate::ai::safety::OutboundDecision::Deny { code, .. } = decision {
                     self.metrics.inc_deliverability_blocked(code);
                 }
             }
-            Err(
-                crate::error::AppError::RecipientNotAllowed { .. }
+            Err(err) => self.record_outbound_policy_err_metrics(err),
+        }
+    }
+
+    fn record_outbound_policy_err_metrics(&self, err: &crate::error::AppError) {
+        if matches!(
+            err,
+            crate::error::AppError::RecipientNotAllowed { .. }
                 | crate::error::AppError::PolicyDenied { .. }
                 | crate::error::AppError::DraftOnlyBlocked { .. }
-                | crate::error::AppError::Validation { .. },
-            ) => self.metrics.inc_policy_deny(),
-            Err(_) => {}
+                | crate::error::AppError::Validation { .. }
+        ) {
+            self.metrics.inc_policy_deny();
         }
-        res
     }
 
     /// Re-evaluate hard-deny outbound policies (verified From domain, allowed_recipients,
     /// max_send_recipients, draft_only, DLP Deny, suppression list, daily domain quota,
-    /// and deliverability circuit breaker) without blocking on `HoldForApproval`.
+    /// and deliverability circuit breaker) without blocking on `HoldForApproval`, and atomically
+    /// reserve one per-domain daily send quota slot when permitted.
     pub async fn evaluate_approval_dispatch_policies(
         &self,
         check: &crate::ai::safety::OutboundCheck,
-    ) -> AppResult<()> {
-        let decision = match self.outbound_policy.evaluate(check).await {
+    ) -> AppResult<Option<crate::deliverability::DomainQuotaGuard>> {
+        let (decision, quota_guard) = match self.outbound_policy.evaluate(check).await {
             Err(err) => {
-                if matches!(
-                    err,
-                    crate::error::AppError::RecipientNotAllowed { .. }
-                        | crate::error::AppError::PolicyDenied { .. }
-                        | crate::error::AppError::DraftOnlyBlocked { .. }
-                        | crate::error::AppError::Validation { .. }
-                ) {
-                    self.metrics.inc_policy_deny();
-                }
+                self.record_outbound_policy_err_metrics(&err);
                 return Err(err);
             }
-            Ok(deny @ crate::ai::safety::OutboundDecision::Deny { .. }) => deny,
-            Ok(other) => match self.deliverability_policy.evaluate(check).await {
-                Ok(deny @ crate::ai::safety::OutboundDecision::Deny { .. }) => deny,
-                Ok(_) => other,
+            Ok(deny @ crate::ai::safety::OutboundDecision::Deny { .. }) => (deny, None),
+            Ok(downgrade @ crate::ai::safety::OutboundDecision::DowngradeToDraft { .. }) => {
+                (downgrade, None)
+            }
+            Ok(other) => match self.deliverability_policy.evaluate_and_reserve(check).await {
+                Ok((deny @ crate::ai::safety::OutboundDecision::Deny { .. }, _)) => (deny, None),
+                Ok((_, guard)) => (other, guard),
                 Err(err) => return Err(err),
             },
         };
         match decision {
             crate::ai::safety::OutboundDecision::Allow
-            | crate::ai::safety::OutboundDecision::HoldForApproval { .. } => Ok(()),
+            | crate::ai::safety::OutboundDecision::HoldForApproval { .. } => Ok(quota_guard),
             crate::ai::safety::OutboundDecision::DowngradeToDraft { .. } => {
                 self.metrics.inc_policy_deny();
                 Err(crate::error::AppError::draft_only_blocked())
@@ -475,8 +537,7 @@ impl AppState {
         }
         let recipient = to
             .first()
-            .map(|r| crate::ai::safety::extract_email_address(r))
-            .filter(|s| !s.is_empty());
+            .and_then(|r| crate::deliverability::extract_lenient_email_address(r));
         let event = crate::storage::NewDeliverabilityEvent {
             domain,
             mailbox_id: Some(self.mailbox_id().to_string()),
@@ -597,6 +658,7 @@ impl AppState {
             shutdown: self.shutdown_tx.subscribe(),
             shutdown_tx: self.shutdown_tx.clone(),
             svix_replay_cache: self.svix_replay_cache.clone(),
+            ses_replay_cache: self.ses_replay_cache.clone(),
             idempotency_locks: self.idempotency_locks.clone(),
             primary_mailbox_id: self.primary_mailbox_id.clone(),
             base_blobs: self.base_blobs.clone(),

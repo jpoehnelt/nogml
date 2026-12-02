@@ -3013,10 +3013,81 @@ async fn contract_deliverability_suppression_events_and_circuit_state(
         .unwrap();
     assert_eq!(with_expired.len(), 2);
 
+    // count_active_suppressions excludes expired entries and matches active count.
+    let active_before_delete = store.count_active_suppressions(now_ms).await.unwrap();
+    assert!(active_before_delete >= 1);
+
+    // LIKE wildcard characters `%` and `_` in `q` are matched literally, not as SQL wildcards.
+    let wildcard_email = format!("wild_card-{suffix}@example.com");
+    let non_wildcard_email = format!("wildxcard-{suffix}@example.com");
+    store
+        .upsert_suppression(NewSuppressionInput {
+            email: wildcard_email.clone(),
+            reason: SuppressionReason::Manual,
+            source: SuppressionSource::Manual,
+            detail: Some(format!("100% match {suffix}")),
+            created_at_ms: Some(now_ms + 10),
+            expires_at_ms: None,
+        })
+        .await
+        .unwrap();
+    store
+        .upsert_suppression(NewSuppressionInput {
+            email: non_wildcard_email.clone(),
+            reason: SuppressionReason::Manual,
+            source: SuppressionSource::Manual,
+            detail: Some(format!("1000 match {suffix}")),
+            created_at_ms: Some(now_ms + 11),
+            expires_at_ms: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.count_active_suppressions(now_ms).await.unwrap(),
+        active_before_delete + 2
+    );
+
+    let literal_underscore = store
+        .list_suppressions(
+            &SuppressionQuery {
+                q: Some(format!("wild_card-{suffix}")),
+                include_expired: false,
+                limit: 50,
+                ..Default::default()
+            },
+            now_ms,
+        )
+        .await
+        .unwrap();
+    assert_eq!(literal_underscore.len(), 1);
+    assert_eq!(literal_underscore[0].email, wildcard_email);
+
+    let literal_percent = store
+        .list_suppressions(
+            &SuppressionQuery {
+                q: Some(format!("100% match {suffix}")),
+                include_expired: false,
+                limit: 50,
+                ..Default::default()
+            },
+            now_ms,
+        )
+        .await
+        .unwrap();
+    assert_eq!(literal_percent.len(), 1);
+    assert_eq!(literal_percent[0].email, wildcard_email);
+
+    assert!(store.delete_suppression(&wildcard_email).await.unwrap());
+    assert!(store.delete_suppression(&non_wildcard_email).await.unwrap());
+
     // Delete suppression returns true once, then false.
     assert!(store.delete_suppression(&bounced_email).await.unwrap());
     assert!(!store.delete_suppression(&bounced_email).await.unwrap());
     assert!(store.delete_suppression(&expired_email).await.unwrap());
+    assert_eq!(
+        store.count_active_suppressions(now_ms).await.unwrap(),
+        active_before_delete - 1
+    );
 
     // 2. Deliverability events & windowed counts.
     for (kind, offset_ms) in [

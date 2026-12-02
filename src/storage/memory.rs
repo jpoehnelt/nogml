@@ -4385,6 +4385,14 @@ impl MailStore for MemoryStore {
         Ok(out)
     }
 
+    async fn count_active_suppressions(&self, now_ms: i64) -> AppResult<u64> {
+        let map = self
+            .suppressions
+            .read()
+            .map_err(|_| AppError::Storage("MemoryStore suppressions read lock poisoned".into()))?;
+        Ok(map.values().filter(|entry| entry.is_active(now_ms)).count() as u64)
+    }
+
     async fn delete_suppression(&self, email: &str) -> AppResult<bool> {
         let key = normalize_contact_email(email);
         if key.is_empty() {

@@ -6,7 +6,10 @@
 //! - Rolling bounce-rate and complaint-rate circuit breaker with `min_samples` and manual pause/resume
 //! - Dry-run deliverability checks, Prometheus `/metrics`, and SQLite persistence across restarts
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
 use async_trait::async_trait;
 use axum::{
@@ -168,10 +171,16 @@ async fn send_json(
     (status, json)
 }
 
-async fn post_ses_sns(app: &Router, inner_notification: Value) -> (StatusCode, Value) {
+static NEXT_SNS_MESSAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+async fn post_ses_sns_with_message_id(
+    app: &Router,
+    message_id: &str,
+    inner_notification: Value,
+) -> (StatusCode, Value) {
     let envelope = json!({
         "Type": "Notification",
-        "MessageId": "sns-msg-1",
+        "MessageId": message_id,
         "TopicArn": "arn:aws:sns:us-east-1:123456789012:ses-events",
         "Timestamp": Utc::now().to_rfc3339(),
         "Message": inner_notification.to_string(),
@@ -192,6 +201,11 @@ async fn post_ses_sns(app: &Router, inner_notification: Value) -> (StatusCode, V
     let status = resp.status();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn post_ses_sns(app: &Router, inner_notification: Value) -> (StatusCode, Value) {
+    let seq = NEXT_SNS_MESSAGE_ID.fetch_add(1, Ordering::Relaxed);
+    post_ses_sns_with_message_id(app, &format!("sns-msg-{seq}"), inner_notification).await
 }
 
 async fn post_resend_signed(app: &Router, svix_id: &str, payload: Value) -> (StatusCode, Value) {
@@ -420,7 +434,9 @@ async fn ses_bounce_and_complaint_webhooks_auto_suppress_and_block_sends() {
     assert_eq!(status, StatusCode::OK, "body={unblocked}");
     assert_eq!(transport.count(), 2);
 
-    // 9. Verify GET /v1/deliverability/stats reports counts accurately with read scope.
+    // 9. Verify GET /v1/deliverability/stats reports counts accurately with read scope
+    // for caller's own domain (omitting global suppression_count), while global admin sees
+    // suppression_count.
     let (status, stats) = send_json(
         &app,
         "GET",
@@ -437,7 +453,18 @@ async fn ses_bounce_and_complaint_webhooks_auto_suppress_and_block_sends() {
     assert_eq!(dom["soft_bounce"], 1);
     assert_eq!(dom["complaint"], 1);
     assert_eq!(dom["circuit_breaker"]["tripped"], false); // below min_samples=20
-    assert_eq!(stats["suppression_count"], 1); // complainer@victim.example still suppressed
+    assert!(stats.get("suppression_count").is_none());
+
+    let (status, admin_stats) = send_json(
+        &app,
+        "GET",
+        "/v1/deliverability/stats?domain=acme.example",
+        Some("tok_admin"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(admin_stats["suppression_count"], 1); // complainer@victim.example still suppressed
 }
 
 #[tokio::test]
@@ -517,12 +544,23 @@ async fn resend_signed_bounce_and_complaint_webhooks_auto_suppress() {
     }
     assert_eq!(transport.count(), 0);
 
-    // 4. Listing suppressions with source=resend returns both entries.
+    // 4. Listing suppressions requires global admin (read and mailbox-scoped admin are blocked).
+    for non_global in ["tok_read", "tok_scoped_admin"] {
+        let (status, _) = send_json(
+            &app,
+            "GET",
+            "/v1/suppression?source=resend",
+            Some(non_global),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
     let (status, list) = send_json(
         &app,
         "GET",
         "/v1/suppression?source=resend",
-        Some("tok_read"),
+        Some("tok_admin"),
         None,
     )
     .await;
@@ -846,7 +884,7 @@ async fn sqlite_persists_suppression_and_manual_pause_across_restart() {
             &app,
             "GET",
             "/v1/deliverability/stats?domain=acme.example",
-            Some("tok_read"),
+            Some("tok_admin"),
             None,
         )
         .await;
@@ -855,4 +893,491 @@ async fn sqlite_persists_suppression_and_manual_pause_across_restart() {
         assert_eq!(stats["suppression_count"], 1);
         assert_eq!(transport.count(), 0);
     }
+}
+
+#[tokio::test]
+async fn tenant_scoping_blocks_cross_tenant_deliverability_stats_and_suppression_reads() {
+    let mut cfg = base_config();
+    cfg.mailboxes = vec!["bob@other.example".to_string()];
+    cfg.scoped_tokens.push(ScopedTokenConfig {
+        token: "tok_bob_read".to_string(),
+        mailbox_id: Some("bob@other.example".to_string()),
+        shared_mailboxes: Vec::new(),
+        scopes: vec![AuthScope::Read],
+        draft_only: None,
+        allowed_recipients: None,
+        max_send_recipients: None,
+    });
+    let store: Arc<dyn MailStore> = Arc::new(MemoryStore::new(&cfg.user_email));
+    let (app, state, _transport) = build_app_with_store(cfg, store);
+
+    // Seed BYOD custom domains for tenant A (sender@acme.example) and tenant B (bob@other.example).
+    state
+        .store
+        .create_domain(nogml::domains::NewDomainInput {
+            id: None,
+            domain: "brand-a.example".to_string(),
+            mailbox_id: "sender@acme.example".to_string(),
+            provider: nogml::domains::DomainProviderKind::Manual,
+            provider_domain_id: None,
+            status: nogml::domains::DomainStatus::Verified,
+            dns_records: Vec::new(),
+            dkim_verified: true,
+            spf_verified: true,
+            dmarc_verified: true,
+            mx_verified: true,
+            catch_all_mailbox: None,
+            last_error: None,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .create_domain(nogml::domains::NewDomainInput {
+            id: None,
+            domain: "brand-b.example".to_string(),
+            mailbox_id: "bob@other.example".to_string(),
+            provider: nogml::domains::DomainProviderKind::Manual,
+            provider_domain_id: None,
+            status: nogml::domains::DomainStatus::Verified,
+            dns_records: Vec::new(),
+            dkim_verified: true,
+            spf_verified: true,
+            dmarc_verified: true,
+            mx_verified: true,
+            catch_all_mailbox: None,
+            last_error: None,
+        })
+        .await
+        .unwrap();
+
+    // Seed deliverability events across all 4 domains and 1 global suppression entry.
+    for domain in [
+        "acme.example",
+        "brand-a.example",
+        "other.example",
+        "brand-b.example",
+    ] {
+        state
+            .store
+            .record_deliverability_event(nogml::storage::NewDeliverabilityEvent {
+                domain: domain.to_string(),
+                mailbox_id: None,
+                kind: nogml::storage::DeliverabilityEventKind::Sent,
+                recipient: Some("rcpt@external.example".to_string()),
+                provider: Some("test".to_string()),
+                detail: None,
+                created_at_ms: None,
+            })
+            .await
+            .unwrap();
+    }
+    state
+        .store
+        .upsert_suppression(nogml::storage::NewSuppressionInput {
+            email: "secret.bounce@victim.example".to_string(),
+            reason: nogml::storage::SuppressionReason::HardBounce,
+            source: nogml::storage::SuppressionSource::SesSns,
+            detail: Some("tenant-b diagnostic".to_string()),
+            created_at_ms: None,
+            expires_at_ms: None,
+        })
+        .await
+        .unwrap();
+
+    // Non-global-admin tokens (including mailbox-scoped Admin) are blocked on GET /v1/suppression.
+    for tok in ["tok_read", "tok_scoped_admin", "tok_bob_read"] {
+        let (status, _) = send_json(&app, "GET", "/v1/suppression", Some(tok), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "expected 403 for {tok}");
+    }
+    let (status, sup) = send_json(&app, "GET", "/v1/suppression", Some("tok_admin"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sup["count"], 1);
+
+    // Tenant A listing stats without ?domain= sees only acme.example & brand-a.example, no suppression_count.
+    let (status, a_stats) = send_json(
+        &app,
+        "GET",
+        "/v1/deliverability/stats",
+        Some("tok_read"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(a_stats.get("suppression_count").is_none());
+    let mut a_domains: Vec<String> = a_stats["domains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["domain"].as_str().unwrap().to_string())
+        .collect();
+    a_domains.sort();
+    assert_eq!(a_domains, vec!["acme.example", "brand-a.example"]);
+
+    // Tenant A querying Tenant B's domains via ?domain= gets 403 Forbidden.
+    for forbidden_domain in ["other.example", "brand-b.example"] {
+        let (status, _) = send_json(
+            &app,
+            "GET",
+            &format!("/v1/deliverability/stats?domain={forbidden_domain}"),
+            Some("tok_read"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    // Tenant A querying its own BYOD domain via ?domain= succeeds without suppression_count.
+    let (status, own_byod) = send_json(
+        &app,
+        "GET",
+        "/v1/deliverability/stats?domain=brand-a.example",
+        Some("tok_read"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(own_byod.get("suppression_count").is_none());
+    assert_eq!(own_byod["domains"][0]["domain"], "brand-a.example");
+
+    // Global admin sees all 4 domains and global suppression_count.
+    let (status, admin_stats) = send_json(
+        &app,
+        "GET",
+        "/v1/deliverability/stats",
+        Some("tok_admin"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(admin_stats["suppression_count"], 1);
+    assert_eq!(admin_stats["domains"].as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn lenient_webhook_parsing_handles_unquoted_commas_parens_and_skips_invalid_recipients() {
+    let cfg = base_config();
+    let store: Arc<dyn MailStore> = Arc::new(MemoryStore::new(&cfg.user_email));
+    let (app, _state, _transport) = build_app_with_store(cfg, store);
+
+    // 1. SES bounce with unquoted comma in From + display-name recipient + invalid recipient.
+    let (status, ses_resp) = post_ses_sns(
+        &app,
+        json!({
+            "notificationType": "Bounce",
+            "bounce": {
+                "bounceType": "Permanent",
+                "bouncedRecipients": [
+                    { "emailAddress": "Recipient, VIP <VIP.Bounce@Victim.Example>" },
+                    { "emailAddress": "not-an-email" }
+                ]
+            },
+            "mail": {
+                "source": "Acme, Inc. <sender@acme.example>",
+                "destination": ["Recipient, VIP <VIP.Bounce@Victim.Example>"]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={ses_resp}");
+    assert_eq!(ses_resp["domain"], "acme.example");
+    assert_eq!(ses_resp["suppressed"], json!(["vip.bounce@victim.example"]));
+    assert_eq!(ses_resp["events_recorded"], 1);
+
+    // 2. Resend signed bounce with parenthesized display name in From and To + invalid recipient.
+    let (status, resend_resp) = post_resend_signed(
+        &app,
+        "svix_lenient_1",
+        json!({
+            "type": "email.bounced",
+            "created_at": Utc::now().to_rfc3339(),
+            "data": {
+                "email_id": "re_lenient_1",
+                "from": "Support (Billing) <support@acme.example>",
+                "to": [
+                    "Customer (EU) <eu.bounce@partner.example>",
+                    "broken-recipient-no-at"
+                ],
+                "bounce": { "type": "Permanent", "message": "550 user unknown" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={resend_resp}");
+    assert_eq!(resend_resp["domain"], "acme.example");
+    assert_eq!(
+        resend_resp["suppressed"],
+        json!(["eu.bounce@partner.example"])
+    );
+    assert_eq!(resend_resp["events_recorded"], 1);
+
+    // Confirm stats recorded exactly 2 hard bounces for acme.example (none for invalid recipients).
+    let (status, stats) = send_json(
+        &app,
+        "GET",
+        "/v1/deliverability/stats?domain=acme.example",
+        Some("tok_admin"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stats["domains"][0]["hard_bounce"], 2);
+    assert_eq!(stats["suppression_count"], 2);
+}
+
+#[tokio::test]
+async fn ses_sns_duplicate_message_id_deduplicates_bounces_complaints_and_caps_recipients() {
+    let mut cfg = base_config();
+    cfg.deliverability_max_bounce_rate = 0.05;
+    cfg.deliverability_min_samples = 2;
+    let store: Arc<dyn MailStore> = Arc::new(MemoryStore::new(&cfg.user_email));
+    let (app, state, _transport) = build_app_with_store(cfg, store);
+
+    // Seed 20 sent events so 1 bounce = 5.0% (closed), 2 bounces = 10.0% (open).
+    for i in 0..20 {
+        state
+            .store
+            .record_deliverability_event(nogml::storage::NewDeliverabilityEvent {
+                domain: "acme.example".to_string(),
+                mailbox_id: Some("sender@acme.example".to_string()),
+                kind: nogml::storage::DeliverabilityEventKind::Sent,
+                recipient: Some(format!("ok{i}@partner.example")),
+                provider: Some("ses".to_string()),
+                detail: None,
+                created_at_ms: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let bounce_payload = json!({
+        "notificationType": "Bounce",
+        "bounce": {
+            "bounceType": "Permanent",
+            "bouncedRecipients": [{ "emailAddress": "dup.bounce@partner.example" }]
+        },
+        "mail": { "source": "sender@acme.example" }
+    });
+
+    // First delivery records 1 hard bounce.
+    let (st1, r1) =
+        post_ses_sns_with_message_id(&app, "sns-retry-bounce-1", bounce_payload.clone()).await;
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(r1["status"], "recorded");
+    assert_eq!(r1["events_recorded"], 1);
+
+    // SNS retry with same MessageId is deduplicated and does NOT double-count or trip breaker.
+    let (st2, r2) = post_ses_sns_with_message_id(&app, "sns-retry-bounce-1", bounce_payload).await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(r2["status"], "duplicate");
+    assert_eq!(r2["duplicate"], true);
+
+    // Same for Complaint retries.
+    let complaint_payload = json!({
+        "notificationType": "Complaint",
+        "complaint": {
+            "complainedRecipients": [{ "emailAddress": "dup.comp@partner.example" }]
+        },
+        "mail": { "source": "sender@acme.example" }
+    });
+    let (st3, r3) =
+        post_ses_sns_with_message_id(&app, "sns-retry-comp-1", complaint_payload.clone()).await;
+    assert_eq!(st3, StatusCode::OK);
+    assert_eq!(r3["status"], "recorded");
+    let (st4, r4) = post_ses_sns_with_message_id(&app, "sns-retry-comp-1", complaint_payload).await;
+    assert_eq!(st4, StatusCode::OK);
+    assert_eq!(r4["status"], "duplicate");
+
+    let (status, stats) = send_json(
+        &app,
+        "GET",
+        "/v1/deliverability/stats?domain=acme.example",
+        Some("tok_admin"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stats["domains"][0]["hard_bounce"], 1);
+    assert_eq!(stats["domains"][0]["complaint"], 1);
+
+    // Verify large webhook recipient batch is deduplicated and capped at MAX_WEBHOOK_DELIVERABILITY_RECIPIENTS.
+    let mut big_list = Vec::new();
+    for i in 0..600 {
+        big_list.push(json!({ "emailAddress": format!("bulk{i}@partner.example") }));
+        big_list.push(json!({ "emailAddress": format!("BULK{i}@partner.example") }));
+    }
+    let (st5, r5) = post_ses_sns(
+        &app,
+        json!({
+            "notificationType": "Bounce",
+            "bounce": {
+                "bounceType": "Permanent",
+                "bouncedRecipients": big_list
+            },
+            "mail": { "source": "sender@acme.example" }
+        }),
+    )
+    .await;
+    assert_eq!(st5, StatusCode::OK);
+    assert_eq!(
+        r5["events_recorded"],
+        nogml::deliverability::MAX_WEBHOOK_DELIVERABILITY_RECIPIENTS
+    );
+    assert_eq!(
+        r5["suppressed"].as_array().unwrap().len(),
+        nogml::deliverability::MAX_WEBHOOK_DELIVERABILITY_RECIPIENTS
+    );
+}
+
+#[derive(Clone)]
+struct DelayedFailingTransport {
+    sent: Arc<Mutex<Vec<OutboundMessage>>>,
+    delay_ms: u64,
+    fail_next: Arc<AtomicBool>,
+}
+
+impl DelayedFailingTransport {
+    fn new(delay_ms: u64) -> Self {
+        Self {
+            sent: Arc::new(Mutex::new(Vec::new())),
+            delay_ms,
+            fail_next: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.sent.lock().unwrap().len()
+    }
+}
+
+#[async_trait]
+impl MailTransport for DelayedFailingTransport {
+    fn name(&self) -> &'static str {
+        "delayed_mock"
+    }
+
+    fn capabilities(&self) -> TransportCapabilities {
+        TransportCapabilities {
+            provider: "delayed_mock".to_string(),
+            supports_raw_mime: true,
+            supports_scheduled_send: false,
+            supports_idempotency_key: false,
+            supports_inbound_webhooks: false,
+            supports_delivery_webhooks: false,
+            max_message_bytes: 10 * 1024 * 1024,
+        }
+    }
+
+    async fn send(
+        &self,
+        msg: &OutboundMessage,
+        _idempotency_key: Option<&str>,
+    ) -> AppResult<SendOutcome> {
+        if self.delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+        }
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(nogml::error::AppError::Internal(
+                "simulated transport failure".to_string(),
+            ));
+        }
+        let mut guard = self.sent.lock().unwrap();
+        let idx = guard.len() + 1;
+        guard.push(msg.clone());
+        Ok(SendOutcome {
+            provider: "delayed_mock".to_string(),
+            provider_message_id: format!("delayed_msg_{idx}"),
+            provider_thread_id: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn concurrent_daily_send_quota_race_prevents_overshoot_and_releases_on_transport_error() {
+    let mut cfg = base_config();
+    cfg.daily_send_limit_per_domain = 2;
+    let store: Arc<dyn MailStore> = Arc::new(MemoryStore::new(&cfg.user_email));
+    let resend = Arc::new(HttpResendClient::new("http://127.0.0.1:9", None));
+    let transport = DelayedFailingTransport::new(60);
+    let state =
+        AppState::with_backends(cfg, store, resend).with_transport(Arc::new(transport.clone()));
+    let app = build_router(state);
+
+    // 1. First send fails on transport -> reservation MUST be released cleanly.
+    transport.fail_next.store(true, Ordering::SeqCst);
+    let (st_fail, _) = send_json(
+        &app,
+        "POST",
+        "/v1/messages/send",
+        Some("tok_send"),
+        Some(json!({
+            "to": ["retry@partner.example"],
+            "subject": "Will fail",
+            "text": "Transport error should release quota slot"
+        })),
+    )
+    .await;
+    assert_eq!(st_fail, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(transport.count(), 0);
+
+    // 2. Consume 1 of 2 daily slots so daily_sent == limit - 1.
+    let (st_first, first_resp) = send_json(
+        &app,
+        "POST",
+        "/v1/messages/send",
+        Some("tok_send"),
+        Some(json!({
+            "to": ["first@partner.example"],
+            "subject": "Slot 1",
+            "text": "Consumes 1 of 2"
+        })),
+    )
+    .await;
+    assert_eq!(st_first, StatusCode::OK, "body={first_resp}");
+    assert_eq!(transport.count(), 1);
+
+    // 3. Fire 8 concurrent sends for the single remaining slot.
+    let mut join_set = tokio::task::JoinSet::new();
+    for i in 0..8 {
+        let app_clone = app.clone();
+        join_set.spawn(async move {
+            send_json(
+                &app_clone,
+                "POST",
+                "/v1/messages/send",
+                Some("tok_send"),
+                Some(json!({
+                    "to": [format!("race{i}@partner.example")],
+                    "subject": format!("Race {i}"),
+                    "text": "Concurrent send at limit - 1"
+                })),
+            )
+            .await
+        });
+    }
+    let mut results = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        results.push(res.unwrap());
+    }
+
+    let ok_count = results
+        .iter()
+        .filter(|(st, _)| *st == StatusCode::OK)
+        .count();
+    let denied_quota_count = results
+        .iter()
+        .filter(|(st, body)| {
+            *st == StatusCode::FORBIDDEN && body["error"]["code"] == "daily_send_limit_exceeded"
+        })
+        .count();
+
+    assert_eq!(
+        ok_count, 1,
+        "expected exactly 1 winner, results={results:?}"
+    );
+    assert_eq!(
+        denied_quota_count, 7,
+        "expected 7 quota denials, results={results:?}"
+    );
+    assert_eq!(transport.count(), 2, "transport must never overshoot limit");
 }

@@ -3,7 +3,7 @@
 //! inline base64 payloads and SigV4-authenticated S3 `.eml` fetches.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Mutex as StdMutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -48,6 +48,10 @@ const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 const SES_MAX_MESSAGE_BYTES: usize = 40 * 1024 * 1024;
 const MAX_ERROR_SNIPPET_CHARS: usize = 512;
+/// TTL for deduplicating AWS SNS `MessageId` retries on SES bounce/complaint notifications (1 hour).
+pub const SES_SNS_REPLAY_TTL_SECS: u64 = 3600;
+/// Maximum cached SES SNS `MessageId` entries to bound memory usage.
+pub const SES_SNS_REPLAY_MAX_ENTRIES: usize = 50_000;
 const SNS_CERT_CACHE_TTL: Duration = Duration::from_secs(3600);
 const SNS_CERT_CACHE_MAX_ENTRIES: usize = 64;
 
@@ -1641,10 +1645,25 @@ async fn handle_ses_bounce(
     .unwrap_or_else(|| Utc::now().timestamp_millis());
 
     let mut recipients: Vec<(String, Option<&SesBouncedRecipient>)> = Vec::new();
+    let mut seen_recipients: HashSet<String> = HashSet::new();
+    let mut truncated = false;
+    let max_recipients = crate::deliverability::MAX_WEBHOOK_DELIVERABILITY_RECIPIENTS;
     if let Some(b) = bounce {
         for rec in &b.bounced_recipients {
-            let email = crate::storage::normalize_contact_email(&rec.email_address);
-            if !email.is_empty() && !recipients.iter().any(|(e, _)| e == &email) {
+            let Some(email) =
+                crate::deliverability::validate_lenient_webhook_recipient(&rec.email_address)
+            else {
+                tracing::warn!(
+                    raw_recipient = %rec.email_address,
+                    "Skipping invalid SES bounced recipient address"
+                );
+                continue;
+            };
+            if seen_recipients.insert(email.clone()) {
+                if recipients.len() >= max_recipients {
+                    truncated = true;
+                    break;
+                }
                 recipients.push((email, Some(rec)));
             }
         }
@@ -1653,11 +1672,28 @@ async fn handle_ses_bounce(
         && let Some(m) = mail
     {
         for dest in &m.destination {
-            let email = crate::storage::normalize_contact_email(dest);
-            if !email.is_empty() && !recipients.iter().any(|(e, _)| e == &email) {
+            let Some(email) = crate::deliverability::validate_lenient_webhook_recipient(dest)
+            else {
+                tracing::warn!(
+                    raw_recipient = %dest,
+                    "Skipping invalid SES bounce destination address"
+                );
+                continue;
+            };
+            if seen_recipients.insert(email.clone()) {
+                if recipients.len() >= max_recipients {
+                    truncated = true;
+                    break;
+                }
                 recipients.push((email, None));
             }
         }
+    }
+    if truncated {
+        tracing::warn!(
+            limit = max_recipients,
+            "Truncated SES bounce webhook recipients to per-webhook cap"
+        );
     }
 
     let mut suppressed: Vec<String> = Vec::new();
@@ -1693,7 +1729,7 @@ async fn handle_ses_bounce(
         for (email, rec_info) in recipients {
             let detail = format_ses_bounce_detail(bounce, rec_info);
             if is_permanent {
-                if let Ok(entry) = state
+                let entry = state
                     .store
                     .upsert_suppression(crate::storage::NewSuppressionInput {
                         email: email.clone(),
@@ -1703,11 +1739,9 @@ async fn handle_ses_bounce(
                         created_at_ms: Some(ts_ms),
                         expires_at_ms: None,
                     })
-                    .await
-                {
-                    suppressed.push(entry.email);
-                    state.metrics.inc_suppression_added();
-                }
+                    .await?;
+                suppressed.push(entry.email);
+                state.metrics.inc_suppression_added();
                 if !domain.is_empty() {
                     state
                         .store
@@ -1799,10 +1833,25 @@ async fn handle_ses_complaint(
     let detail = format_ses_complaint_detail(complaint);
 
     let mut recipients: Vec<String> = Vec::new();
+    let mut seen_recipients: HashSet<String> = HashSet::new();
+    let mut truncated = false;
+    let max_recipients = crate::deliverability::MAX_WEBHOOK_DELIVERABILITY_RECIPIENTS;
     if let Some(c) = complaint {
         for rec in &c.complained_recipients {
-            let email = crate::storage::normalize_contact_email(&rec.email_address);
-            if !email.is_empty() && !recipients.contains(&email) {
+            let Some(email) =
+                crate::deliverability::validate_lenient_webhook_recipient(&rec.email_address)
+            else {
+                tracing::warn!(
+                    raw_recipient = %rec.email_address,
+                    "Skipping invalid SES complained recipient address"
+                );
+                continue;
+            };
+            if seen_recipients.insert(email.clone()) {
+                if recipients.len() >= max_recipients {
+                    truncated = true;
+                    break;
+                }
                 recipients.push(email);
             }
         }
@@ -1811,11 +1860,28 @@ async fn handle_ses_complaint(
         && let Some(m) = mail
     {
         for dest in &m.destination {
-            let email = crate::storage::normalize_contact_email(dest);
-            if !email.is_empty() && !recipients.contains(&email) {
+            let Some(email) = crate::deliverability::validate_lenient_webhook_recipient(dest)
+            else {
+                tracing::warn!(
+                    raw_recipient = %dest,
+                    "Skipping invalid SES complaint destination address"
+                );
+                continue;
+            };
+            if seen_recipients.insert(email.clone()) {
+                if recipients.len() >= max_recipients {
+                    truncated = true;
+                    break;
+                }
                 recipients.push(email);
             }
         }
+    }
+    if truncated {
+        tracing::warn!(
+            limit = max_recipients,
+            "Truncated SES complaint webhook recipients to per-webhook cap"
+        );
     }
 
     let mut suppressed: Vec<String> = Vec::new();
@@ -1840,7 +1906,7 @@ async fn handle_ses_complaint(
         }
     } else {
         for email in recipients {
-            if let Ok(entry) = state
+            let entry = state
                 .store
                 .upsert_suppression(crate::storage::NewSuppressionInput {
                     email: email.clone(),
@@ -1850,11 +1916,9 @@ async fn handle_ses_complaint(
                     created_at_ms: Some(ts_ms),
                     expires_at_ms: None,
                 })
-                .await
-            {
-                suppressed.push(entry.email);
-                state.metrics.inc_suppression_added();
-            }
+                .await?;
+            suppressed.push(entry.email);
+            state.metrics.inc_suppression_added();
             if !domain.is_empty() {
                 state
                     .store
@@ -2012,18 +2076,45 @@ pub async fn ses_webhook_handler(
         None => serde_json::from_slice(&body)?,
     };
 
-    if notification
+    let is_bounce = notification
         .notification_type
-        .eq_ignore_ascii_case("bounce")
-    {
-        return handle_ses_bounce(&state, &sns, &notification).await;
-    }
+        .eq_ignore_ascii_case("bounce");
+    let is_complaint = notification
+        .notification_type
+        .eq_ignore_ascii_case("complaint");
+    if is_bounce || is_complaint {
+        let dedup_id = non_empty_trimmed(sns.message_id.as_deref());
+        if let Some(msg_id) = dedup_id
+            && !state.ses_replay_cache.check_and_record(msg_id)
+        {
+            tracing::info!(
+                sns_message_id = msg_id,
+                notification_type = %notification.notification_type,
+                "Ignoring duplicate SES SNS notification"
+            );
+            return Ok((
+                StatusCode::OK,
+                Json(json!({
+                    "status": "duplicate",
+                    "duplicate": true,
+                    "notification_type": notification.notification_type,
+                    "message_id": msg_id,
+                })),
+            )
+                .into_response());
+        }
 
-    if notification
-        .notification_type
-        .eq_ignore_ascii_case("complaint")
-    {
-        return handle_ses_complaint(&state, &sns, &notification).await;
+        let res = if is_bounce {
+            handle_ses_bounce(&state, &sns, &notification).await
+        } else {
+            handle_ses_complaint(&state, &sns, &notification).await
+        };
+        if res.is_err()
+            && let Some(msg_id) = dedup_id
+        {
+            state.ses_replay_cache.remove(msg_id);
+        }
+        return res;
     }
 
     if !notification
