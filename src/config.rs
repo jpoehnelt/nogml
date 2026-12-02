@@ -4010,7 +4010,9 @@ embedding_api_key = "toml-embed-key"
             port: 587,
             security_mode: Some("starttls".to_string()),
             username: Some("u".to_string()),
-            password: Some("msa-direct-secret".to_string()),
+            password: Some(crate::crypto::EncryptedSecret::from_stored(
+                "msa-direct-secret",
+            )),
         };
         let msa_dbg = format!("{msa:?}");
         assert!(!msa_dbg.contains("msa-direct-secret"));

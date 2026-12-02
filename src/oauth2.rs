@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    auth::{AgentPolicyOverride, AuthScope, Principal},
+    auth::{AgentPolicyOverride, AuthScope, OperatorPrincipal, Principal},
     config::Config,
     error::{AppError, AppResult},
 };
@@ -377,6 +377,15 @@ fn resolve_oauth2_mailbox(config: &Config, requested: Option<&str>) -> Result<St
     } else {
         Err(format!("Unknown mailbox '{raw}'"))
     }
+}
+
+/// Resolve a cross-mailbox OAuth2 `login_hint` on behalf of a verified [`OperatorPrincipal`].
+fn resolve_oauth2_mailbox_for_operator(
+    _operator: &OperatorPrincipal,
+    config: &Config,
+    requested: &str,
+) -> Result<String, String> {
+    resolve_oauth2_mailbox(config, Some(requested))
 }
 
 /// Map a space-delimited OAuth2 `scope` string (supporting both `nogml` short scopes
@@ -778,8 +787,8 @@ async fn authorize_handler(
             let norm = crate::config::normalize_mailbox_id(hint);
             if norm.eq_ignore_ascii_case(&principal.mailbox_id) {
                 principal.mailbox_id.clone()
-            } else if principal.is_global_admin() {
-                match resolve_oauth2_mailbox(&state.config, Some(hint)) {
+            } else if let Ok(operator) = OperatorPrincipal::try_from_principal(principal.clone()) {
+                match resolve_oauth2_mailbox_for_operator(&operator, &state.config, hint) {
                     Ok(mb) => mb,
                     Err(msg) => {
                         return oauth2_error(StatusCode::BAD_REQUEST, "invalid_request", msg);

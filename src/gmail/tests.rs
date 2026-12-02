@@ -1705,7 +1705,9 @@ async fn watch_stop_and_all_settings_crud() {
             port: 587,
             security_mode: Some("starttls".to_string()),
             username: Some("alias-user".to_string()),
-            password: Some("super-secret-msa-pw".to_string()),
+            password: Some(crate::crypto::EncryptedSecret::from_stored(
+                "super-secret-msa-pw",
+            )),
         }),
         ..Default::default()
     };

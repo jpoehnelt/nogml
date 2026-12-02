@@ -7,6 +7,7 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -17,10 +18,11 @@ use uuid::Uuid;
 
 use crate::{
     blob::open_blob_store,
-    config::{BlobBackend, Config, TransportBackend, validate_config},
+    config::{BlobBackend, Config, TransportBackend, normalize_mailbox_id, validate_config},
+    error::AppResult,
     imap::build_tls_acceptor,
     secrets::{SecretResolutionReport, check_secret_file_permissions},
-    storage::open_store_async,
+    storage::{MailStore, open_store_async},
     transport::{GmailTransportConfig, SesConfig, SmtpConfig},
 };
 
@@ -106,7 +108,8 @@ pub async fn run_doctor(
     checks.push(check_secret_permissions(config, &resolution));
 
     // 3. storage (MailStore connectivity + history_id + mailbox count)
-    checks.push(check_storage(config).await);
+    let (storage_check, opened_store) = check_storage(config).await;
+    checks.push(storage_check);
 
     // 4. blobs (BlobStore reachability + fs writability)
     checks.push(check_blobs(config).await);
@@ -117,8 +120,8 @@ pub async fn run_doctor(
     // 6. transport (active outbound transport credentials/config)
     checks.push(check_transport(config));
 
-    // 7. security_posture (auth, insecure webhooks, private endpoints)
-    checks.push(check_security_posture(config));
+    // 7. security_posture (auth, insecure webhooks, private endpoints, encryption strict mode)
+    checks.push(check_security_posture(config, opened_store.as_deref()).await);
 
     DoctorReport::from_checks(checks)
 }
@@ -230,30 +233,36 @@ fn sanitize_storage_error(err: &str, config: &Config) -> String {
     sanitized
 }
 
-async fn check_storage(config: &Config) -> DoctorCheck {
+async fn check_storage(config: &Config) -> (DoctorCheck, Option<Arc<dyn MailStore>>) {
     let store = match open_store_async(config).await {
         Ok(s) => s,
         Err(err) => {
-            return DoctorCheck {
-                name: "storage".to_string(),
-                status: DoctorStatus::Fail,
-                detail: sanitize_storage_error(&err.to_string(), config),
-            };
+            return (
+                DoctorCheck {
+                    name: "storage".to_string(),
+                    status: DoctorStatus::Fail,
+                    detail: sanitize_storage_error(&err.to_string(), config),
+                },
+                None,
+            );
         }
     };
 
     let history_id = match store.current_history_id().await {
         Ok(hid) => hid,
         Err(err) => {
-            return DoctorCheck {
-                name: "storage".to_string(),
-                status: DoctorStatus::Fail,
-                detail: format!(
-                    "{} store probe failed: {}",
-                    store.backend_name(),
-                    sanitize_storage_error(&err.to_string(), config)
-                ),
-            };
+            return (
+                DoctorCheck {
+                    name: "storage".to_string(),
+                    status: DoctorStatus::Fail,
+                    detail: format!(
+                        "{} store probe failed: {}",
+                        store.backend_name(),
+                        sanitize_storage_error(&err.to_string(), config)
+                    ),
+                },
+                None,
+            );
         }
     };
 
@@ -262,14 +271,15 @@ async fn check_storage(config: &Config) -> DoctorCheck {
         _ => config.known_mailboxes().len(),
     };
 
-    DoctorCheck {
+    let check = DoctorCheck {
         name: "storage".to_string(),
         status: DoctorStatus::Pass,
         detail: format!(
             "{} store reachable (history_id={history_id}, mailboxes={mailbox_count})",
             store.backend_name()
         ),
-    }
+    };
+    (check, Some(store))
 }
 
 fn verify_dir_writable(dir: &Path) -> Result<(), String> {
@@ -613,7 +623,44 @@ fn check_transport(config: &Config) -> DoctorCheck {
     }
 }
 
-fn check_security_posture(config: &Config) -> DoctorCheck {
+/// Count non-empty unencrypted plaintext secret rows (`sendAs.smtp_msa.password` and
+/// `inbox_rules.webhook_secret`) across all known and persisted mailboxes.
+async fn count_plaintext_secrets(config: &Config, store: &dyn MailStore) -> AppResult<u64> {
+    let mut mailboxes = config.known_mailboxes();
+    for raw_mb in store.list_mailbox_ids().await? {
+        let norm = normalize_mailbox_id(&raw_mb);
+        if !norm.is_empty() && !mailboxes.contains(&norm) {
+            mailboxes.push(norm);
+        }
+    }
+
+    let mut plaintext_count = 0u64;
+    for mb in &mailboxes {
+        let scoped = store.for_mailbox(mb);
+        let settings = scoped.get_settings().await?;
+        for entry in &settings.send_as {
+            if let Some(ref msa) = entry.smtp_msa
+                && let Some(ref pw) = msa.password
+                && !pw.is_empty()
+                && !pw.is_encrypted()
+            {
+                plaintext_count += 1;
+            }
+        }
+        let rules = scoped.list_inbox_rules().await?;
+        for rule in &rules {
+            if let Some(ref secret) = rule.actions.webhook_secret
+                && !secret.is_empty()
+                && !secret.is_encrypted()
+            {
+                plaintext_count += 1;
+            }
+        }
+    }
+    Ok(plaintext_count)
+}
+
+async fn check_security_posture(config: &Config, store: Option<&dyn MailStore>) -> DoctorCheck {
     let mut warnings = Vec::new();
 
     if config.auth_tokens.is_empty() && config.scoped_tokens.is_empty() && !config.oauth2_enabled()
@@ -632,6 +679,22 @@ fn check_security_posture(config: &Config) -> DoctorCheck {
     if config.allow_private_endpoints {
         warnings.push(
             "allow_private_endpoints is enabled: SSRF private IP protections are relaxed"
+                .to_string(),
+        );
+    }
+
+    let has_encryption_key = config
+        .encryption_key
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_encryption_key
+        && !config.encryption_strict
+        && let Some(store) = store
+        && let Ok(0) = count_plaintext_secrets(config, store).await
+    {
+        warnings.push(
+            "NOGML_ENCRYPTION_KEY is configured and zero plaintext secret rows remain, but NOGML_ENCRYPTION_STRICT (security.encryption_strict) is false; enable encryption_strict = true to enforce ciphertext-only secret reads"
                 .to_string(),
         );
     }
@@ -976,5 +1039,125 @@ mod tests {
                 "doctor output leaked '{forbidden}': {rendered}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn doctor_warns_when_encryption_key_set_zero_plaintext_and_strict_false() {
+        use crate::{
+            crypto::{EncryptedSecret, SecretCipher, generate_formatted_key},
+            models::{SendAs, SmtpMsa},
+            storage::{InboxRuleActions, NewInboxRule, SqliteStore},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("doctor_strict.db");
+        let (_, k1) = generate_formatted_key("k1").unwrap();
+        let cipher = SecretCipher::from_raw_keys(Some(&k1), &[]).unwrap();
+
+        // Seed encrypted secrets only (zero plaintext rows).
+        {
+            let store = SqliteStore::open(&db_path, "agent@example.com").unwrap();
+            let mut settings = store.get_settings().await.unwrap();
+            settings.send_as.push(SendAs {
+                send_as_email: "billing@example.com".to_string(),
+                smtp_msa: Some(SmtpMsa {
+                    host: "smtp.example.com".to_string(),
+                    port: 587,
+                    security_mode: Some("starttls".to_string()),
+                    username: Some("billing".to_string()),
+                    password: Some(
+                        EncryptedSecret::from_plaintext(&cipher, "smtp-secret-value").unwrap(),
+                    ),
+                }),
+                ..Default::default()
+            });
+            store.save_settings(settings).await.unwrap();
+            store
+                .create_inbox_rule(&NewInboxRule {
+                    name: "Encrypted hook".to_string(),
+                    enabled: true,
+                    match_query: "subject:invoice".to_string(),
+                    vip_only: false,
+                    actions: InboxRuleActions {
+                        webhook_url: Some("https://hooks.example.com/inv".to_string()),
+                        webhook_secret: Some(
+                            EncryptedSecret::from_plaintext(&cipher, "wh-secret-value").unwrap(),
+                        ),
+                        ..Default::default()
+                    },
+                })
+                .await
+                .unwrap();
+        }
+
+        let mut cfg = Config::for_test();
+        cfg.storage = crate::config::StorageBackend::Sqlite;
+        cfg.db_path = db_path.clone();
+        cfg.auth_tokens = vec!["operator-tok".to_string()];
+        cfg.resend_api_key = Some("re_test_key".to_string());
+        cfg.encryption_key = Some(k1.clone());
+        cfg.encryption_strict = false;
+
+        // 1. Key configured + 0 plaintext rows + strict=false -> security_posture warns.
+        let report_warn = run_doctor(&cfg, None, SecretResolutionReport::default()).await;
+        assert!(report_warn.ok);
+        let posture = report_warn
+            .checks
+            .iter()
+            .find(|c| c.name == "security_posture")
+            .unwrap();
+        assert_eq!(posture.status, DoctorStatus::Warn, "{posture:?}");
+        assert!(
+            posture.detail.contains("encryption_strict = true"),
+            "expected encryption_strict guidance, got: {}",
+            posture.detail
+        );
+        let rendered = serde_json::to_string(&report_warn).unwrap();
+        assert!(!rendered.contains("smtp-secret-value"));
+        assert!(!rendered.contains("wh-secret-value"));
+
+        // 2. Enabling encryption_strict = true clears the warning cleanly.
+        cfg.encryption_strict = true;
+        let report_pass = run_doctor(&cfg, None, SecretResolutionReport::default()).await;
+        assert!(report_pass.ok);
+        assert_eq!(report_pass.summary.warn, 0, "{report_pass:?}");
+        let posture_pass = report_pass
+            .checks
+            .iter()
+            .find(|c| c.name == "security_posture")
+            .unwrap();
+        assert_eq!(posture_pass.status, DoctorStatus::Pass);
+
+        // 3. If a legacy plaintext secret row still exists, strict=false must NOT advise turning
+        //    on encryption_strict = true prematurely.
+        {
+            let store = SqliteStore::open(&db_path, "agent@example.com").unwrap();
+            store
+                .create_inbox_rule(&NewInboxRule {
+                    name: "Legacy plaintext hook".to_string(),
+                    enabled: true,
+                    match_query: "subject:legacy".to_string(),
+                    vip_only: false,
+                    actions: InboxRuleActions {
+                        webhook_url: Some("https://hooks.example.com/legacy".to_string()),
+                        webhook_secret: Some(EncryptedSecret::from_stored("legacy-plain-secret")),
+                        ..Default::default()
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        cfg.encryption_strict = false;
+        let report_legacy = run_doctor(&cfg, None, SecretResolutionReport::default()).await;
+        let posture_legacy = report_legacy
+            .checks
+            .iter()
+            .find(|c| c.name == "security_posture")
+            .unwrap();
+        assert_eq!(
+            posture_legacy.status,
+            DoctorStatus::Pass,
+            "{posture_legacy:?}"
+        );
     }
 }

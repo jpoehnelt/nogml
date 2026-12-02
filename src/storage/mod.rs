@@ -97,6 +97,28 @@ pub struct StoredMessage {
     pub unsubscribe: Option<UnsubscribeInfo>,
 }
 
+impl StoredMessage {
+    /// Return the inline RFC 2822 bytes stored on this struct (may be empty when raw blobs are
+    /// offloaded to an external `BlobStore` or omitted by metadata-only list queries).
+    ///
+    /// Async handlers with access to `AppState` should use `AppState::load_raw_rfc2822` or
+    /// `AppState::hydrate_raw_rfc2822` so external blobs are hydrated transparently.
+    pub fn raw_rfc2822_inline(&self) -> &[u8] {
+        &self.raw_rfc2822
+    }
+
+    /// Returns `true` when inline RFC 2822 bytes are populated on this struct.
+    pub fn has_inline_raw_rfc2822(&self) -> bool {
+        !self.raw_rfc2822.is_empty()
+    }
+
+    /// Replace the inline RFC 2822 bytes on this struct (for example after hydrating from an
+    /// external `BlobStore` via `AppState::hydrate_raw_rfc2822`).
+    pub fn set_raw_rfc2822_inline(&mut self, bytes: Vec<u8>) {
+        self.raw_rfc2822 = bytes;
+    }
+}
+
 /// Hard ceiling applied to caller-supplied SQL `LIMIT` values before casting to `i64`
 /// so extreme values like `usize::MAX` never wrap negative.
 pub const MAX_SQL_LIMIT: usize = 10_000;
@@ -994,7 +1016,7 @@ pub struct InboxRuleActions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub webhook_secret: Option<String>,
+    pub webhook_secret: Option<crate::crypto::EncryptedSecret>,
 }
 
 impl std::fmt::Debug for InboxRuleActions {
@@ -1005,13 +1027,7 @@ impl std::fmt::Debug for InboxRuleActions {
             .field("archive", &self.archive)
             .field("mark_read", &self.mark_read)
             .field("webhook_url", &self.webhook_url)
-            .field(
-                "webhook_secret",
-                &self
-                    .webhook_secret
-                    .as_ref()
-                    .map(|_| crate::secrets::REDACTED),
-            )
+            .field("webhook_secret", &self.webhook_secret)
             .finish()
     }
 }
@@ -1117,7 +1133,7 @@ impl InboxRule {
                 has_webhook_secret: self
                     .actions
                     .webhook_secret
-                    .as_deref()
+                    .as_ref()
                     .is_some_and(|s| !s.is_empty()),
             },
             created_at_ms: self.created_at_ms,
@@ -1158,7 +1174,13 @@ pub fn normalize_inbox_rule_actions(actions: &InboxRuleActions) -> InboxRuleActi
         archive: actions.archive,
         mark_read: actions.mark_read,
         webhook_url: normalize_optional_text(actions.webhook_url.as_deref()),
-        webhook_secret: normalize_optional_text(actions.webhook_secret.as_deref()),
+        webhook_secret: normalize_optional_text(
+            actions
+                .webhook_secret
+                .as_ref()
+                .map(crate::crypto::EncryptedSecret::as_stored),
+        )
+        .map(crate::crypto::EncryptedSecret::from_stored),
     }
 }
 

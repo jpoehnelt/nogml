@@ -21,7 +21,6 @@ use tracing::{debug, warn};
 use crate::{
     AppState,
     auth::{AuthScope, Principal},
-    blob::is_external_blob_store,
     error::{AppError, AppResult},
     events::{EventSource, MailEvent},
     filter::{FilterDecision, InboundMessage, apply_filter_labels},
@@ -2455,18 +2454,8 @@ impl ImapSession {
             }
         };
         if !sel.read_only && self.has_scope(AuthScope::Write) {
-            let expunged = self
-                .state
-                .store
-                .imap_expunge_uids(&sel.mailbox, None)
-                .await?;
+            let expunged = self.state.imap_expunge_uids(&sel.mailbox, None).await?;
             for entry in &expunged {
-                if entry.permanently_deleted {
-                    let _ = self
-                        .state
-                        .post_delete_message(&entry.message_id, &entry.attachment_ids)
-                        .await;
-                }
                 self.state.events.publish(
                     EventSource::Imap,
                     MailEvent::MessageDeleted {
@@ -2598,16 +2587,9 @@ impl ImapSession {
 
         let expunged = self
             .state
-            .store
             .imap_expunge_uids(&sel.mailbox, uid_ranges)
             .await?;
         for entry in &expunged {
-            if entry.permanently_deleted {
-                let _ = self
-                    .state
-                    .post_delete_message(&entry.message_id, &entry.attachment_ids)
-                    .await;
-            }
             self.state.events.publish(
                 EventSource::Imap,
                 MailEvent::MessageDeleted {
@@ -2848,11 +2830,8 @@ impl ImapSession {
 
             let full_msg = if needs_full_msg {
                 let mut loaded = self.state.store.get_message(&snap_entry.message_id).await?;
-                if needs_raw
-                    && is_external_blob_store(self.state.blobs.as_ref())
-                    && let Some(ref mut msg) = loaded
-                {
-                    msg.raw_rfc2822 = self.state.load_raw_rfc2822(msg).await?;
+                if needs_raw && let Some(ref mut msg) = loaded {
+                    self.state.hydrate_raw_rfc2822(msg).await?;
                 }
                 loaded
             } else {
@@ -3014,13 +2993,12 @@ impl ImapSession {
             effective.seq = snap_entry.seq;
             effective.uid = snap_entry.uid;
 
+            let mut raw_hydrated = false;
             let mut full_msg = if needs_full_for_search {
                 let mut loaded = self.state.store.get_message(&snap_entry.message_id).await?;
-                if needs_raw_for_search
-                    && is_external_blob_store(self.state.blobs.as_ref())
-                    && let Some(ref mut msg) = loaded
-                {
-                    msg.raw_rfc2822 = self.state.load_raw_rfc2822(msg).await?;
+                if needs_raw_for_search && let Some(ref mut msg) = loaded {
+                    self.state.hydrate_raw_rfc2822(msg).await?;
+                    raw_hydrated = true;
                 }
                 loaded
             } else {
@@ -3042,11 +3020,10 @@ impl ImapSession {
                 full_msg = self.state.store.get_message(&snap_entry.message_id).await?;
             }
             if needs_raw_for_sort
-                && is_external_blob_store(self.state.blobs.as_ref())
+                && !raw_hydrated
                 && let Some(ref mut msg) = full_msg
-                && msg.raw_rfc2822.is_empty()
             {
-                msg.raw_rfc2822 = self.state.load_raw_rfc2822(msg).await?;
+                self.state.hydrate_raw_rfc2822(msg).await?;
             }
 
             let sent_date_ms = if needs_raw_for_sort {
@@ -3056,8 +3033,8 @@ impl ImapSession {
             };
             let size = full_msg
                 .as_ref()
-                .filter(|m| !m.raw_rfc2822.is_empty())
-                .map(|m| m.raw_rfc2822.len())
+                .filter(|m| m.has_inline_raw_rfc2822())
+                .map(|m| m.raw_rfc2822_inline().len())
                 .unwrap_or_else(|| effective.size_estimate.max(0) as usize);
 
             matched_items.push(SortMessageItem {
@@ -3193,13 +3170,12 @@ impl ImapSession {
             effective.seq = snap_entry.seq;
             effective.uid = snap_entry.uid;
 
+            let mut raw_hydrated = false;
             let mut full_msg = if needs_full_for_search {
                 let mut loaded = self.state.store.get_message(&snap_entry.message_id).await?;
-                if needs_raw_for_search
-                    && is_external_blob_store(self.state.blobs.as_ref())
-                    && let Some(ref mut msg) = loaded
-                {
-                    msg.raw_rfc2822 = self.state.load_raw_rfc2822(msg).await?;
+                if needs_raw_for_search && let Some(ref mut msg) = loaded {
+                    self.state.hydrate_raw_rfc2822(msg).await?;
+                    raw_hydrated = true;
                 }
                 loaded
             } else {
@@ -3220,11 +3196,8 @@ impl ImapSession {
             if full_msg.is_none() {
                 full_msg = self.state.store.get_message(&snap_entry.message_id).await?;
             }
-            if is_external_blob_store(self.state.blobs.as_ref())
-                && let Some(ref mut msg) = full_msg
-                && msg.raw_rfc2822.is_empty()
-            {
-                msg.raw_rfc2822 = self.state.load_raw_rfc2822(msg).await?;
+            if !raw_hydrated && let Some(ref mut msg) = full_msg {
+                self.state.hydrate_raw_rfc2822(msg).await?;
             }
 
             let sent_date_ms = message_sent_date_ms(full_msg.as_ref(), effective.internal_date_ms);
@@ -3426,8 +3399,8 @@ impl ImapSession {
                 else {
                     continue;
                 };
-                if needs_raw && is_external_blob_store(self.state.blobs.as_ref()) {
-                    msg.raw_rfc2822 = self.state.load_raw_rfc2822(&msg).await?;
+                if needs_raw {
+                    self.state.hydrate_raw_rfc2822(&mut msg).await?;
                 }
                 Some(msg)
             } else {
@@ -4608,7 +4581,7 @@ fn write_fetch_item(
     utf8_accept: bool,
 ) {
     let upper = item.to_ascii_uppercase();
-    let raw_bytes: &[u8] = msg.map(|m| m.raw_rfc2822.as_slice()).unwrap_or(&[]);
+    let raw_bytes: &[u8] = msg.map(StoredMessage::raw_rfc2822_inline).unwrap_or(&[]);
     match upper.as_str() {
         "UID" => {
             out.extend_from_slice(format!("UID {}", entry.uid).as_bytes());
@@ -5622,21 +5595,22 @@ fn eval_search_criteria(
         SearchKey::Bcc(s) => msg.is_some_and(|m| m.bcc_addrs.iter().any(|a| contains_ci(a, s))),
         SearchKey::Subject(s) => msg.is_some_and(|m| contains_ci(&m.subject, s)),
         SearchKey::Body(s) => msg.is_some_and(|m| {
+            let raw = m.raw_rfc2822_inline();
             contains_ci(&m.text_body, s)
                 || m.html_body.as_deref().is_some_and(|h| contains_ci(h, s))
-                || (!m.raw_rfc2822.is_empty()
+                || (!raw.is_empty()
                     && contains_ci(
-                        &String::from_utf8_lossy(split_raw_header_and_body(&m.raw_rfc2822).1),
+                        &String::from_utf8_lossy(split_raw_header_and_body(raw).1),
                         s,
                     ))
         }),
         SearchKey::Text(s) => msg.is_some_and(|m| {
-            let raw = String::from_utf8_lossy(&m.raw_rfc2822);
+            let raw = String::from_utf8_lossy(m.raw_rfc2822_inline());
             contains_ci(&raw, s) || contains_ci(&m.subject, s) || contains_ci(&m.text_body, s)
         }),
         SearchKey::Header(field, val) => msg.is_some_and(|m| {
             let filtered = crate::imap::mime_fmt::filter_header_fields(
-                crate::imap::mime_fmt::split_raw_header_and_body(&m.raw_rfc2822).0,
+                crate::imap::mime_fmt::split_raw_header_and_body(m.raw_rfc2822_inline()).0,
                 std::slice::from_ref(field),
                 false,
             );
@@ -5702,7 +5676,7 @@ fn eval_search_criteria(
 
 fn sent_date(msg: Option<&StoredMessage>) -> Option<chrono::NaiveDate> {
     let m = msg?;
-    let parsed = mail_parser::MessageParser::new().parse(&m.raw_rfc2822)?;
+    let parsed = mail_parser::MessageParser::new().parse(m.raw_rfc2822_inline())?;
     let dt = parsed.date()?;
     chrono::NaiveDate::from_ymd_opt(dt.year as i32, dt.month as u32, dt.day as u32)
 }

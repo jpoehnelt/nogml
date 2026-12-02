@@ -3,10 +3,10 @@
 
 use async_trait::async_trait;
 use axum::{
-    extract::{Request, State},
-    http::{HeaderMap, Method, header},
+    extract::{FromRef, FromRequestParts, Request, State},
+    http::{HeaderMap, Method, header, request::Parts},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -229,6 +229,69 @@ impl Principal {
                 scope.as_str()
             )))
         }
+    }
+}
+
+/// Typed Axum extractor certifying that the authenticated caller holds global operator
+/// privilege (`Principal::is_global_admin() == true`).
+///
+/// Reuses the [`Principal`] placed in request extensions by [`require_auth`] or authenticates
+/// the bearer/API-key token via `AppState::auth` when mounted on a router without the global
+/// middleware, returning `403 Forbidden` unless `principal.is_global_admin()` is `true`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperatorPrincipal(pub Principal);
+
+impl OperatorPrincipal {
+    /// Promote an authenticated [`Principal`] into an [`OperatorPrincipal`], returning
+    /// `403 Forbidden` unless `principal.is_global_admin()` is `true`.
+    pub fn try_from_principal(principal: Principal) -> AppResult<Self> {
+        principal.require_global_admin()?;
+        Ok(Self(principal))
+    }
+
+    /// Borrow the underlying [`Principal`].
+    pub fn principal(&self) -> &Principal {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for OperatorPrincipal {
+    type Target = Principal;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<S> FromRequestParts<S> for OperatorPrincipal
+where
+    AppState: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let path = parts.uri.path().to_string();
+        let reject = |err: AppError| {
+            if is_ai_v1_path(&path) {
+                err.into_ai_response()
+            } else {
+                err.into_response()
+            }
+        };
+
+        let principal = if let Some(existing) = parts.extensions.get::<Principal>().cloned() {
+            existing
+        } else {
+            let base = AppState::from_ref(state);
+            let token = extract_request_token(&parts.headers, parts.uri.query());
+            base.auth
+                .authenticate_bearer(token.as_deref())
+                .await
+                .map_err(&reject)?
+        };
+
+        Self::try_from_principal(principal).map_err(reject)
     }
 }
 
@@ -1317,5 +1380,74 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn operator_principal_extractor_enforces_global_admin_without_middleware() {
+        use axum::{Router, body::Body, http::StatusCode, routing::get};
+        use tower::ServiceExt;
+
+        let mut cfg = Config::for_test();
+        cfg.auth_tokens = vec!["global-op-token".to_string()];
+        cfg.scoped_tokens = vec![ScopedTokenConfig {
+            token: "mailbox-admin-token".to_string(),
+            mailbox_id: Some("alice@example.com".to_string()),
+            shared_mailboxes: Vec::new(),
+            scopes: vec![AuthScope::Admin],
+            draft_only: None,
+            allowed_recipients: None,
+            max_send_recipients: None,
+        }];
+        let state = AppState::from_config(cfg).unwrap();
+
+        async fn op_only(OperatorPrincipal(p): OperatorPrincipal) -> String {
+            assert!(p.is_global_admin());
+            p.mailbox_id
+        }
+
+        // Mounted WITHOUT require_auth middleware to prove compile-time/extractor safety.
+        let app = Router::new()
+            .route("/v1/operator-check", get(op_only))
+            .with_state(state);
+
+        // Missing credentials -> 401
+        let unauth = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/operator-check")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Mailbox-scoped Admin token -> 403 Forbidden
+        let scoped_admin = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/operator-check")
+                    .header(header::AUTHORIZATION, "Bearer mailbox-admin-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scoped_admin.status(), StatusCode::FORBIDDEN);
+
+        // Global operator token -> 200 OK
+        let global_ok = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/operator-check")
+                    .header(header::AUTHORIZATION, "Bearer global-op-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(global_ok.status(), StatusCode::OK);
     }
 }

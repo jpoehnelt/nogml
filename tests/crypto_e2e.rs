@@ -214,7 +214,13 @@ async fn sqlite_encrypts_send_as_and_inbox_rule_secrets_and_signs_webhooks() {
         .find(|s| s.send_as_email == "billing@example.com")
         .unwrap();
     assert_eq!(
-        billing.smtp_msa.as_ref().unwrap().password.as_deref(),
+        billing
+            .smtp_msa
+            .as_ref()
+            .unwrap()
+            .password
+            .as_ref()
+            .map(nogml::crypto::EncryptedSecret::as_stored),
         Some(smtp_secret)
     );
 
@@ -410,7 +416,7 @@ async fn cli_generate_key_and_rotate_key_e2e_multi_mailbox() {
                 port: 587,
                 security_mode: Some("starttls".to_string()),
                 username: Some("bob".to_string()),
-                password: Some(bob_smtp_pw.to_string()),
+                password: Some(nogml::crypto::EncryptedSecret::from_stored(bob_smtp_pw)),
             }),
             ..Default::default()
         });
@@ -424,7 +430,9 @@ async fn cli_generate_key_and_rotate_key_e2e_multi_mailbox() {
                 vip_only: false,
                 actions: InboxRuleActions {
                     webhook_url: Some(format!("{}/bob-hook", mock_server.uri())),
-                    webhook_secret: Some(bob_wh_secret.to_string()),
+                    webhook_secret: Some(nogml::crypto::EncryptedSecret::from_stored(
+                        bob_wh_secret,
+                    )),
                     ..Default::default()
                 },
             })
@@ -580,7 +588,13 @@ encryption_previous_keys = ["file://{}"]
         .find(|s| s.send_as_email == "alice-alias@example.com")
         .unwrap();
     assert_eq!(
-        alice_alias.smtp_msa.as_ref().unwrap().password.as_deref(),
+        alice_alias
+            .smtp_msa
+            .as_ref()
+            .unwrap()
+            .password
+            .as_ref()
+            .map(nogml::crypto::EncryptedSecret::as_stored),
         Some(alice_smtp_pw)
     );
 
@@ -592,7 +606,13 @@ encryption_previous_keys = ["file://{}"]
         .find(|s| s.send_as_email == "bob-alias@example.com")
         .unwrap();
     assert_eq!(
-        bob_alias.smtp_msa.as_ref().unwrap().password.as_deref(),
+        bob_alias
+            .smtp_msa
+            .as_ref()
+            .unwrap()
+            .password
+            .as_ref()
+            .map(nogml::crypto::EncryptedSecret::as_stored),
         Some(bob_smtp_pw)
     );
 
@@ -925,15 +945,24 @@ async fn put_patch_send_as_and_patch_rule_encrypt_updated_secrets_and_env_file_w
         .find(|s| s.send_as_email == "ops@example.com")
         .unwrap();
     assert_eq!(
-        ops.smtp_msa.as_ref().unwrap().password.as_deref(),
+        ops.smtp_msa
+            .as_ref()
+            .unwrap()
+            .password
+            .as_ref()
+            .map(nogml::crypto::EncryptedSecret::as_stored),
         Some("pw-after-patch")
     );
     let stored_rule = state.store.get_inbox_rule(rule_id).await.unwrap().unwrap();
     assert_eq!(
-        state
-            .cipher
-            .decrypt(stored_rule.actions.webhook_secret.as_deref().unwrap())
-            .unwrap(),
+        stored_rule
+            .actions
+            .webhook_secret
+            .as_ref()
+            .unwrap()
+            .expose(&state.cipher)
+            .unwrap()
+            .as_str(),
         "rule-sec-v2"
     );
 }
@@ -990,7 +1019,9 @@ async fn strict_encryption_rejects_legacy_plaintext_until_rotated_and_disabled_r
                 port: 587,
                 security_mode: Some("starttls".to_string()),
                 username: Some("legacy".to_string()),
-                password: Some("legacy-unencrypted-pw".to_string()),
+                password: Some(nogml::crypto::EncryptedSecret::from_stored(
+                    "legacy-unencrypted-pw",
+                )),
             }),
         }])
         .unwrap();
@@ -1069,7 +1100,8 @@ async fn strict_encryption_rejects_legacy_plaintext_until_rotated_and_disabled_r
                 .as_ref()
                 .unwrap()
                 .password
-                .as_deref(),
+                .as_ref()
+                .map(nogml::crypto::EncryptedSecret::as_stored),
             Some("legacy-unencrypted-pw")
         );
     }

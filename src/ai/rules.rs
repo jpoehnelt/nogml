@@ -14,7 +14,7 @@ use crate::{
     ai::{channel_for_source, sanitize_untrusted_text, to_compact_message, validate_resource_id},
     auth::{AuthScope, Principal},
     config::Config,
-    crypto::SecretCipher,
+    crypto::{EncryptedSecret, SecretCipher},
     error::{AppError, AppResult},
     events::{EventBus, EventSource, MailEvent},
     models::{GmailFilter, LABEL_DRAFT, LABEL_INBOX, LABEL_SENT, LABEL_UNREAD},
@@ -424,7 +424,7 @@ pub fn validate_rule_actions_with_policy(
         validate_webhook_url_with_policy(url, policy)?;
     }
     if let Some(ref secret) = normalized.webhook_secret
-        && has_control_chars(secret)
+        && has_control_chars(secret.as_stored())
     {
         return Err(AppError::validation(
             "webhook_secret contains disallowed control characters",
@@ -602,7 +602,7 @@ pub fn gmail_filter_matches_with_labels(
         let msg_size = if msg.size_estimate > 0 {
             i64::from(msg.size_estimate)
         } else {
-            msg.raw_rfc2822.len() as i64
+            msg.raw_rfc2822_inline().len() as i64
         };
         let cmp = criteria
             .size_comparison
@@ -952,10 +952,10 @@ pub async fn evaluate_inbox_rules_with_cipher(
         let signature = match rule
             .actions
             .webhook_secret
-            .as_deref()
+            .as_ref()
             .filter(|s| !s.is_empty())
         {
-            Some(raw_secret) => match cipher.decrypt(raw_secret) {
+            Some(stored_secret) => match stored_secret.expose(cipher) {
                 Ok(plain) if !plain.is_empty() => {
                     Some(compute_webhook_signature(&plain, &body_bytes))
                 }
@@ -1144,8 +1144,8 @@ pub async fn execute_create_rule_with_context(
         || input
             .actions
             .webhook_secret
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
+            .as_ref()
+            .is_some_and(|s| !s.as_stored().trim().is_empty());
     if sets_webhook && let Some(ref p) = principal {
         p.require_scope(AuthScope::Admin)?;
     }
@@ -1155,7 +1155,10 @@ pub async fn execute_create_rule_with_context(
     if let Some(ref secret) = validated.actions.webhook_secret
         && !secret.is_empty()
     {
-        validated.actions.webhook_secret = Some(state.cipher.encrypt(secret)?);
+        validated.actions.webhook_secret = Some(EncryptedSecret::from_plaintext(
+            &state.cipher,
+            secret.as_stored(),
+        )?);
     }
     let created = state.store.create_inbox_rule(&validated).await?;
     state
@@ -1189,12 +1192,16 @@ pub async fn execute_patch_rule_with_context(
     let existing_plain_secret = existing
         .actions
         .webhook_secret
-        .as_deref()
-        .and_then(|s| state.cipher.decrypt(s).ok());
+        .as_ref()
+        .and_then(|s| s.expose(&state.cipher).ok());
     let touches_webhook = patch.actions.as_ref().is_some_and(|actions| {
         let normalized = normalize_inbox_rule_actions(actions);
+        let next_secret = normalized
+            .webhook_secret
+            .as_ref()
+            .map(EncryptedSecret::as_stored);
         normalized.webhook_url != existing.actions.webhook_url
-            || normalized.webhook_secret != existing_plain_secret
+            || next_secret != existing_plain_secret.as_deref().map(String::as_str)
     });
     let modifies_webhook_rule_trigger = existing.actions.webhook_url.is_some()
         && (patch.match_query.is_some() || patch.vip_only.is_some() || patch.enabled.is_some());
@@ -1224,7 +1231,10 @@ pub async fn execute_patch_rule_with_context(
         if let Some(ref secret) = validated_actions.webhook_secret
             && !secret.is_empty()
         {
-            validated_actions.webhook_secret = Some(state.cipher.encrypt(secret)?);
+            validated_actions.webhook_secret = Some(EncryptedSecret::from_plaintext(
+                &state.cipher,
+                secret.as_stored(),
+            )?);
         }
         patch.actions = Some(validated_actions);
     }
@@ -1340,16 +1350,13 @@ pub async fn execute_test_rule(
 
         let matched = if rule.match_query.trim().is_empty() {
             rule.vip_only
-        } else if crate::search::query_uses_filename(&parsed_query) && msg.raw_rfc2822.is_empty() {
+        } else if crate::search::query_uses_filename(&parsed_query) && !msg.has_inline_raw_rfc2822()
+        {
             let mut hydrated = msg.clone();
             if let Ok(Some(full)) = state.store.get_message(&msg.id).await {
-                hydrated.raw_rfc2822 = full.raw_rfc2822;
+                hydrated = full;
             }
-            if hydrated.raw_rfc2822.is_empty()
-                && let Ok(raw) = state.load_raw_rfc2822(&hydrated).await
-            {
-                hydrated.raw_rfc2822 = raw;
-            }
+            let _ = state.hydrate_raw_rfc2822(&mut hydrated).await;
             matches_message(&parsed_query, &hydrated)
         } else {
             matches_message(&parsed_query, msg)

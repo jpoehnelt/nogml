@@ -1633,11 +1633,6 @@ async fn sync_drafts_pull(
                 }
             }
 
-            let old_local_msg_id = local_draft_msg_id_by_id.get(&local_id).cloned();
-            let old_att_ids = match old_local_msg_id.as_deref() {
-                Some(old_mid) => state.collect_external_attachment_ids(old_mid).await,
-                None => Vec::new(),
-            };
             let input = parse_raw_to_new_message_input(
                 raw_bytes,
                 mapped_labels,
@@ -1648,11 +1643,7 @@ async fn sync_drafts_pull(
                 false,
                 false,
             );
-            let updated = state.store.update_draft(&local_id, input).await?;
-            if let Some(old_mid) = old_local_msg_id {
-                let _ = state.post_delete_message(&old_mid, &old_att_ids).await;
-            }
-            state.post_store_message(&updated.message).await?;
+            let updated = state.update_draft(&local_id, input).await?;
             local_draft_msg_id_by_id.insert(local_id.clone(), updated.message.id.clone());
             meta.drafts.insert(
                 local_id,
@@ -1690,18 +1681,8 @@ async fn sync_drafts_pull(
         // remove that bare message (and clean up its external blobs/search entry) so `create_draft`
         // stores it cleanly as a draft without duplicating `upstream_gmail_id` or `messages_added`.
         let mut replaced_bare_message = false;
-        if !up_msg_id.is_empty()
-            && let Some(bare) = state.store.find_message_by_upstream_id(&up_msg_id).await?
-        {
-            let att_ids = state.collect_external_attachment_ids(&bare.id).await;
-            if let Some(removed) = state
-                .store
-                .delete_message_by_upstream_id(&up_msg_id)
-                .await?
-            {
-                let _ = state.post_delete_message(&removed.id, &att_ids).await;
-                replaced_bare_message = true;
-            }
+        if !up_msg_id.is_empty() && state.delete_message_by_upstream_id(&up_msg_id).await? {
+            replaced_bare_message = true;
         }
 
         let input = parse_raw_to_new_message_input(
@@ -1746,13 +1727,7 @@ async fn sync_drafts_pull(
             Some(local_draft) => {
                 let current_raw = state.load_raw_rfc2822(&local_draft.message).await?;
                 if sha256_hex(&current_raw) == prev_hash {
-                    let att_ids = state
-                        .collect_external_attachment_ids(&local_draft.message.id)
-                        .await;
-                    if state.store.delete_draft(&local_id).await? {
-                        let _ = state
-                            .post_delete_message(&local_draft.message.id, &att_ids)
-                            .await;
+                    if state.delete_draft(&local_id).await? {
                         report.messages_deleted += 1;
                     }
                     meta.drafts.remove(&local_id);
@@ -1848,12 +1823,9 @@ async fn run_incremental(
                     );
                     continue;
                 }
-                let att_ids = match state.store.find_message_by_upstream_id(&uid).await? {
-                    Some(existing) => state.collect_external_attachment_ids(&existing.id).await,
-                    None => Vec::new(),
-                };
-                if let Some(removed_msg) = state.store.delete_message_by_upstream_id(&uid).await? {
-                    let _ = state.post_delete_message(&removed_msg.id, &att_ids).await;
+                if let Some(removed_msg) =
+                    state.delete_message_by_upstream_id_returning(&uid).await?
+                {
                     report.messages_deleted += 1;
                     state.events.publish(
                         EventSource::GmailSync,

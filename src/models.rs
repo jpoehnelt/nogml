@@ -365,7 +365,7 @@ pub struct SmtpMsa {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub password: Option<String>,
+    pub password: Option<crate::crypto::EncryptedSecret>,
 }
 
 impl std::fmt::Debug for SmtpMsa {
@@ -377,11 +377,7 @@ impl std::fmt::Debug for SmtpMsa {
             .field("username", &self.username)
             .field(
                 "password",
-                &self
-                    .password
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(|_| crate::secrets::REDACTED),
+                &self.password.as_ref().filter(|s| !s.is_empty()),
             )
             .finish()
     }
